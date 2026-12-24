@@ -3,10 +3,12 @@ package com.chesscompanion.mobile
 import kotlin.math.abs
 
 /**
- * Lightweight board state tracker for Screen Overlay mode.
- * Applies 2-square (normal move/capture), 3-square (en passant), and 4-square (castling)
- * deltas detected by ScreenBoardScanner with pseudo-legal chess move validation so
- * noisy pixel deltas never corrupt the tracked position.
+ * Board state tracker for Screen Overlay mode.
+ * Supports:
+ * - Instant 1-ply and 2-ply occupancy sync directly from ScreenBoardScanner (immune to yellow
+ *   last-move highlights and catches up automatically when opened mid-opening like 1. e4 c6).
+ * - Full pseudo-legal move validation (normal moves, captures, en passant, castling, promotion).
+ * - Undo/Reset/FEN load and move history export.
  */
 class ChessState {
 	private val board = Array(8) { CharArray(8) { '.' } }
@@ -27,6 +29,8 @@ class ChessState {
 		history.clear()
 		loadFen(START_FEN)
 	}
+
+	fun getTurnColor(): SideColor = if (turn == 'w') SideColor.WHITE else SideColor.BLACK
 
 	fun loadFen(fen: String): Boolean {
 		val parts = fen.trim().split(Regex("\\s+"))
@@ -92,8 +96,6 @@ class ChessState {
 			if (idx % 2 == 0) "${idx / 2 + 1}. ${snap.uci}" else snap.uci
 		}.joinToString(" ")
 
-	fun canUndo(): Boolean = history.isNotEmpty()
-
 	fun undo(): Boolean {
 		if (history.isEmpty()) return false
 		val last = history.removeAt(history.lastIndex)
@@ -102,54 +104,158 @@ class ChessState {
 	}
 
 	/**
-	 * Attempts to infer and apply a pseudo-legal move from two changed squares reported by pixel diff.
+	 * Matches a live 64-square occupancy snapshot (in FEN order: index 0 = a8, 63 = h1)
+	 * against the current position, 1-ply legal moves, and 2-ply legal sequences.
+	 * Returns the list of applied UCI moves (empty if already synced or no clean match).
 	 */
-	fun applyDeltaPair(sqA: String, sqB: String): String? {
-		val pA = getPiece(sqA)
-		val pB = getPiece(sqB)
+	fun syncFromOccupancy(occ: BooleanArray, isWhite: BooleanArray): List<String> {
+		if (occ.size != 64 || isWhite.size != 64) return emptyList()
+		val baseScore = occupancyScore(occ, isWhite)
+		val baseOccMismatch = countOccMismatch(occ)
+		if (baseOccMismatch == 0 && baseScore == 0) return emptyList()
 
-		val aFriendly = isTurnPiece(pA)
-		val bFriendly = isTurnPiece(pB)
+		// 1. Search all 1-ply pseudo-legal moves
+		val moves1 = generatePseudoLegalMoves()
+		var bestMove1: Pair<String, String>? = null
+		var bestScore1 = Int.MAX_VALUE
+		var bestOcc1 = Int.MAX_VALUE
 
-		val (from, to) = when {
-			aFriendly && !bFriendly -> sqA to sqB
-			bFriendly && !aFriendly -> sqB to sqA
-			else -> return null
+		val savedFen = toFen()
+		val savedHistorySize = history.size
+
+		for (m in moves1) {
+			if (!applyMove(m.first, m.second)) continue
+			val s = occupancyScore(occ, isWhite)
+			val o = countOccMismatch(occ)
+			restoreTemp(savedFen, savedHistorySize)
+			if (o < bestOcc1 || (o == bestOcc1 && s < bestScore1)) {
+				bestOcc1 = o
+				bestScore1 = s
+				bestMove1 = m
+			}
 		}
 
-		if (!isPseudoLegalMove(from, to)) return null
-		return if (applyMove(from, to)) "$from$to" else null
-	}
-
-	/**
-	 * Handles 3-square en passant capture deltas automatically.
-	 */
-	fun applyEnPassantDelta(changed: Set<String>): String? {
-		if (enPassant == "-" || enPassant !in changed) return null
-		val epRC = squareToRC(enPassant) ?: return null
-		val capRow = if (turn == 'w') epRC.first + 1 else epRC.first - 1
-		val capSq = rcToSquare(capRow, epRC.second)
-		if (capSq !in changed) return null
-		val from = changed.firstOrNull { it != enPassant && it != capSq } ?: return null
-		if (!isPseudoLegalMove(from, enPassant)) return null
-		return if (applyMove(from, enPassant)) "$from$enPassant" else null
-	}
-
-	/**
-	 * Handles 4-square castling deltas automatically.
-	 */
-	fun applyCastlingDelta(changed: Set<String>): String? {
-		return when {
-			turn == 'w' && changed.containsAll(listOf("e1", "g1", "h1", "f1")) && isPseudoLegalMove("e1", "g1") ->
-				if (applyMove("e1", "g1")) "e1g1" else null
-			turn == 'w' && changed.containsAll(listOf("e1", "c1", "a1", "d1")) && isPseudoLegalMove("e1", "c1") ->
-				if (applyMove("e1", "c1")) "e1c1" else null
-			turn == 'b' && changed.containsAll(listOf("e8", "g8", "h8", "f8")) && isPseudoLegalMove("e8", "g8") ->
-				if (applyMove("e8", "g8")) "e8g8" else null
-			turn == 'b' && changed.containsAll(listOf("e8", "c8", "a8", "d8")) && isPseudoLegalMove("e8", "c8") ->
-				if (applyMove("e8", "c8")) "e8c8" else null
-			else -> null
+		// Accept clean 1-ply move immediately (ignores animations/noise where mismatch stays high).
+		if (bestMove1 != null && bestOcc1 <= 1 && bestScore1 < baseScore) {
+			applyMove(bestMove1.first, bestMove1.second)
+			return listOf("${bestMove1.first}${bestMove1.second}")
 		}
+		if (bestMove1 != null && bestOcc1 == 0) {
+			applyMove(bestMove1.first, bestMove1.second)
+			return listOf("${bestMove1.first}${bestMove1.second}")
+		}
+
+		// 2. If a move pair happened between scans (or overlay opened after 1. e4 c6), search 2-ply moves
+		// touching mismatched squares only so this runs in under 1 millisecond.
+		if (baseOccMismatch in 2..8) {
+			val mismatchedSquares = HashSet<String>()
+			for (i in 0 until 64) {
+				val r = i / 8
+				val c = i % 8
+				val expectedOcc = board[r][c] != '.'
+				val expectedWhite = board[r][c] in 'A'..'Z'
+				if (occ[i] != expectedOcc || (expectedOcc && isWhite[i] != expectedWhite)) {
+					mismatchedSquares.add(rcToSquare(r, c))
+				}
+			}
+
+			val candidate1 = moves1.filter { it.first in mismatchedSquares || it.second in mismatchedSquares }
+			var bestPair: Pair<Pair<String, String>, Pair<String, String>>? = null
+			var bestPairScore = Int.MAX_VALUE
+			var bestPairOcc = Int.MAX_VALUE
+
+			for (m1 in candidate1) {
+				if (!applyMove(m1.first, m1.second)) continue
+				val moves2 = generatePseudoLegalMoves()
+				val fenAfter1 = toFen()
+				val histAfter1 = history.size
+				for (m2 in moves2) {
+					if (m2.first !in mismatchedSquares && m2.second !in mismatchedSquares) continue
+					if (!applyMove(m2.first, m2.second)) continue
+					val s = occupancyScore(occ, isWhite)
+					val o = countOccMismatch(occ)
+					restoreTemp(fenAfter1, histAfter1)
+					if (o < bestPairOcc || (o == bestPairOcc && s < bestPairScore)) {
+						bestPairOcc = o
+						bestPairScore = s
+						bestPair = m1 to m2
+					}
+				}
+				restoreTemp(savedFen, savedHistorySize)
+			}
+
+			if (bestPair != null && bestPairOcc <= 1 && bestPairScore + 2 <= baseScore) {
+				val (m1, m2) = bestPair
+				applyMove(m1.first, m1.second)
+				applyMove(m2.first, m2.second)
+				return listOf("${m1.first}${m1.second}", "${m2.first}${m2.second}")
+			}
+		}
+
+		// Fallback: accept best 1-ply move if it sharply improved occupancy even with minor occlusion.
+		if (bestMove1 != null && bestOcc1 + 2 <= baseOccMismatch && bestScore1 + 3 <= baseScore) {
+			applyMove(bestMove1.first, bestMove1.second)
+			return listOf("${bestMove1.first}${bestMove1.second}")
+		}
+
+		return emptyList()
+	}
+
+	private fun restoreTemp(fen: String, histSize: Int) {
+		loadFen(fen)
+		while (history.size > histSize) {
+			history.removeAt(history.lastIndex)
+		}
+	}
+
+	private fun countOccMismatch(occ: BooleanArray): Int {
+		var mismatches = 0
+		for (i in 0 until 64) {
+			val r = i / 8
+			val c = i % 8
+			val expectedOcc = board[r][c] != '.'
+			if (occ[i] != expectedOcc) mismatches++
+		}
+		return mismatches
+	}
+
+	private fun occupancyScore(occ: BooleanArray, isWhite: BooleanArray): Int {
+		var score = 0
+		for (i in 0 until 64) {
+			val r = i / 8
+			val c = i % 8
+			val piece = board[r][c]
+			val expectedOcc = piece != '.'
+			if (occ[i] != expectedOcc) {
+				score += 3
+			} else if (expectedOcc) {
+				val expectedWhite = piece in 'A'..'Z'
+				if (isWhite[i] != expectedWhite) score += 1
+			}
+		}
+		return score
+	}
+
+	private fun generatePseudoLegalMoves(): List<Pair<String, String>> {
+		val result = ArrayList<Pair<String, String>>(36)
+		for (fr in 0..7) {
+			for (fc in 0..7) {
+				val ch = board[fr][fc]
+				if (!isTurnPiece(ch)) continue
+				val from = rcToSquare(fr, fc)
+				for (tr in 0..7) {
+					for (tc in 0..7) {
+						if (fr == tr && fc == tc) continue
+						if (isTurnPiece(board[tr][tc])) continue
+						val to = rcToSquare(tr, tc)
+						if (isPseudoLegalMove(from, to)) {
+							result.add(from to to)
+						}
+					}
+				}
+			}
+		}
+		return result
 	}
 
 	private fun isPseudoLegalMove(from: String, to: String): Boolean {
@@ -280,11 +386,6 @@ class ChessState {
 
 	private fun isTurnPiece(ch: Char): Boolean =
 		if (turn == 'w') ch in 'A'..'Z' else ch in 'a'..'z'
-
-	private fun getPiece(sq: String): Char {
-		val rc = squareToRC(sq) ?: return '.'
-		return board[rc.first][rc.second]
-	}
 
 	private fun squareToRC(sq: String): Pair<Int, Int>? {
 		if (sq.length < 2) return null

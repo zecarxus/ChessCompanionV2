@@ -79,6 +79,7 @@ class OverlayService : Service() {
 	private val settings = OverlaySettings()
 	private var lastEval: EvalResult? = null
 	private var lastDrawnBestMove: String? = null
+	private var analyzingFen: String? = null
 	private var isScanning: Boolean = false
 	private var isStopping: Boolean = false
 	private var evalJobToken: Int = 0
@@ -331,7 +332,7 @@ class OverlayService : Service() {
 		).apply {
 			gravity = Gravity.TOP or Gravity.START
 			x = dp(12f)
-			y = dp(120f)
+			y = dp(76f)
 		}
 		attachDragAndClick(bubble, bubbleParams) { togglePanel() }
 		bubbleView = bubble
@@ -355,27 +356,22 @@ class OverlayService : Service() {
 		panelView?.visibility = View.VISIBLE
 		windowManager.addView(panelView, panelParams)
 
-		// 4. Background screen scanner wired to validated ChessState & auto-start on board detection
+		// 4. Instant background occupancy scanner wired to ChessState + auto-hide during opponent's turn
 		scanner = ScreenBoardScanner(
 			screenWidth = metrics.widthPixels,
 			screenHeight = metrics.heightPixels,
 			densityDpi = metrics.densityDpi,
-			onDeltaDetected = { changed ->
+			onOccupancyFrame = { occ, isWhite ->
 				serviceScope.launch {
-					val moveUci = when (changed.size) {
-						2 -> {
-							val pair = changed.toList()
-							chessState.applyDeltaPair(pair[0], pair[1])
-						}
-						3 -> chessState.applyEnPassantDelta(changed)
-						4 -> chessState.applyCastlingDelta(changed)
-						else -> null
-					}
-					if (moveUci != null) {
+					if (!isScanning) return@launch
+					val applied = chessState.syncFromOccupancy(occ, isWhite)
+					if (applied.isNotEmpty()) {
 						val fen = chessState.toFen()
 						fenInputView?.setText(fen)
-						statusText?.text = "Tracked move: $moveUci"
-						evaluatePosition(fen)
+						statusText?.text = "Tracked: ${applied.joinToString(" ")}"
+						evaluateIfMyTurn(fen)
+					} else if (analyzingFen != chessState.toFen() && chessState.getTurnColor() == settings.sideColor) {
+						evaluateIfMyTurn(chessState.toFen())
 					}
 				}
 			},
@@ -386,8 +382,8 @@ class OverlayService : Service() {
 					isScanning = true
 					updateBubbleActive(true)
 					updateStartButton(true)
-					statusText?.text = "Chessboard detected — engine started."
-					evaluatePosition(chessState.toFen())
+					statusText?.text = "Chessboard detected — syncing..."
+					evaluateIfMyTurn(chessState.toFen())
 				}
 			},
 			onBoundsChanged = { bounds ->
@@ -399,12 +395,8 @@ class OverlayService : Service() {
 			},
 			onBoardLost = {
 				serviceScope.launch {
-					evalJobToken++
-					stockfish?.stop()
+					clearActiveEval()
 					isScanning = false
-					lastEval = null
-					lastDrawnBestMove = null
-					redrawArrows()
 					updateBubbleActive(false)
 					updateStartButton(false)
 					statusText?.text = "Watching screen for a chessboard..."
@@ -512,13 +504,15 @@ class OverlayService : Service() {
 					settings.engineMode = EngineMode.SINGLE
 					engineText?.text = "Current engine: ${settings.engineMode.label}"
 					savePrefs()
-					if (isScanning) evaluatePosition(chessState.toFen())
+					analyzingFen = null
+					if (isScanning) evaluateIfMyTurn(chessState.toFen())
 				},
 				smallButton("ASM") {
 					settings.engineMode = EngineMode.ASM
 					engineText?.text = "Current engine: ${settings.engineMode.label}"
 					savePrefs()
-					if (isScanning) evaluatePosition(chessState.toFen())
+					analyzingFen = null
+					if (isScanning) evaluateIfMyTurn(chessState.toFen())
 				},
 			),
 		)
@@ -533,14 +527,14 @@ class OverlayService : Service() {
 					colorText?.text = "Current color: ${settings.sideColor.label}"
 					scanner?.setOrientation(settings.sideColor)
 					savePrefs()
-					redrawArrows()
+					if (isScanning) evaluateIfMyTurn(chessState.toFen()) else redrawArrows()
 				},
 				smallButton("Black") {
 					settings.sideColor = SideColor.BLACK
 					colorText?.text = "Current color: ${settings.sideColor.label}"
 					scanner?.setOrientation(settings.sideColor)
 					savePrefs()
-					redrawArrows()
+					if (isScanning) evaluateIfMyTurn(chessState.toFen()) else redrawArrows()
 				},
 			),
 		)
@@ -561,14 +555,16 @@ class OverlayService : Service() {
 					multiLineText?.text = "Multi lines: ${settings.multiLines}"
 					savePrefs()
 					redrawArrows()
-					if (isScanning) evaluatePosition(chessState.toFen())
+					analyzingFen = null
+					if (isScanning) evaluateIfMyTurn(chessState.toFen())
 				},
 				smallButton("+") {
 					settings.multiLines = (settings.multiLines + 1).coerceAtMost(5)
 					multiLineText?.text = "Multi lines: ${settings.multiLines}"
 					savePrefs()
 					redrawArrows()
-					if (isScanning) evaluatePosition(chessState.toFen())
+					analyzingFen = null
+					if (isScanning) evaluateIfMyTurn(chessState.toFen())
 				},
 				hideArrowsBtn!!,
 			),
@@ -589,7 +585,8 @@ class OverlayService : Service() {
 				override fun onStartTrackingTouch(sb: SeekBar?) {}
 				override fun onStopTrackingTouch(sb: SeekBar?) {
 					savePrefs()
-					if (isScanning) evaluatePosition(chessState.toFen())
+					analyzingFen = null
+					if (isScanning) evaluateIfMyTurn(chessState.toFen())
 				}
 			})
 		}
@@ -636,7 +633,8 @@ class OverlayService : Service() {
 				scanner?.setBounds(settings.boardBounds)
 				scanner?.setOrientation(settings.sideColor)
 				scanner?.resume()
-				evaluatePosition(chessState.toFen())
+				analyzingFen = null
+				evaluateIfMyTurn(chessState.toFen())
 			}
 		}.apply {
 			background = roundedBg(Color.rgb(16, 185, 129), 8f)
@@ -658,14 +656,16 @@ class OverlayService : Service() {
 					if (chessState.undo()) {
 						fenInput.setText(chessState.toFen())
 						statusText?.text = "Reverted last move."
-						if (isScanning) evaluatePosition(chessState.toFen())
+						scanner?.forceEmitNextFrame()
+						if (isScanning) evaluateIfMyTurn(chessState.toFen())
 					}
 				},
 				smallButton("Reset") {
 					chessState.reset()
 					fenInput.setText(chessState.toFen())
 					statusText?.text = "Reset to start position."
-					if (isScanning) evaluatePosition(chessState.toFen())
+					scanner?.forceEmitNextFrame()
+					if (isScanning) evaluateIfMyTurn(chessState.toFen())
 				},
 			),
 		)
@@ -747,33 +747,61 @@ class OverlayService : Service() {
 		windowManager.addView(view, params)
 	}
 
+	private fun clearActiveEval() {
+		evalJobToken++
+		analyzingFen = null
+		stockfish?.stop()
+		lastEval = null
+		lastDrawnBestMove = null
+		redrawArrows()
+	}
+
+	private fun evaluateIfMyTurn(fen: String) {
+		if (chessState.getTurnColor() != settings.sideColor) {
+			clearActiveEval()
+			bestMoveText?.text = "Best move: Waiting..."
+			depthText?.text = "Depth: —"
+			statusText?.text = "Opponent's turn — waiting..."
+			return
+		}
+		if (analyzingFen == fen) return
+		evaluatePosition(fen)
+	}
+
 	private fun evaluatePosition(fen: String) {
 		val token = ++evalJobToken
+		analyzingFen = fen
 		stockfish?.stop()
-		statusText?.text = "Checking cloud eval..."
+		lastEval = null
+		redrawArrows()
 
+		// Run local Stockfish immediately so suggestions appear in milliseconds without waiting on network!
+		statusText?.text = "Analyzing (${settings.engineMode.label})..."
+		stockfish?.analyze(
+			fen = fen,
+			engineMode = settings.engineMode,
+			multiLines = settings.multiLines,
+			maxDepth = settings.maxDepth,
+		)
+
+		// Race Lichess cloud eval in parallel for deeper book lines.
 		serviceScope.launch {
 			val cloud = withContext(Dispatchers.IO) {
 				LichessClient.fetchCloudEval(fen, settings.multiLines)
 			}
-			if (token != evalJobToken) return@launch
+			if (token != evalJobToken || !isScanning) return@launch
+			if (chessState.getTurnColor() != settings.sideColor) return@launch
 
 			if (cloud != null && (settings.maxDepth == -1 || cloud.depth <= settings.maxDepth)) {
-				lastEval = cloud
-				updateReadouts(cloud)
-				statusText?.text = "Cloud evaluation ready."
-				redrawArrows()
-				return@launch
+				val currentDepth = lastEval?.depth ?: 0
+				if (cloud.depth >= currentDepth) {
+					stockfish?.stop()
+					lastEval = cloud
+					updateReadouts(cloud)
+					statusText?.text = "Cloud evaluation ready."
+					redrawArrows()
+				}
 			}
-
-			// Fallback to persistent local Stockfish 10 WASM/ASM engine inside OverlayService
-			statusText?.text = "Running local Stockfish (${settings.engineMode.label})..."
-			stockfish?.analyze(
-				fen = fen,
-				engineMode = settings.engineMode,
-				multiLines = settings.multiLines,
-				maxDepth = settings.maxDepth,
-			)
 		}
 	}
 
@@ -794,12 +822,7 @@ class OverlayService : Service() {
 	}
 
 	private fun redrawArrows() {
-		val nextBest = if (settings.arrowsHidden) null else lastEval?.lines?.firstOrNull()?.moves?.firstOrNull()
-		if (nextBest != lastDrawnBestMove) {
-			lastDrawnBestMove = nextBest
-			// Tell scanner to refresh its baseline so our own red/green boxes & arrow never trigger a false move.
-			scanner?.notifyOverlayUpdated()
-		}
+		lastDrawnBestMove = if (settings.arrowsHidden) null else lastEval?.lines?.firstOrNull()?.moves?.firstOrNull()
 		arrowOverlay?.update(
 			bounds = settings.boardBounds,
 			evalLines = lastEval?.lines ?: emptyList(),

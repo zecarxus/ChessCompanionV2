@@ -6,82 +6,143 @@ import { checkVersion } from "./version.js"
 const queryMoveNodes = () => {
 	const desktop = document.querySelectorAll("div[data-ply]:not(.time-white):not(.time-black)")
 	if (desktop.length > 0) return desktop
-	return document.querySelectorAll(".move-list [data-ply]:not(.time-white):not(.time-black), wc-simple-move-list [data-ply]:not(.time-white):not(.time-black), [data-ply].node:not(.time-white):not(.time-black)")
+	return document.querySelectorAll(
+		".move-list [data-ply]:not(.time-white):not(.time-black), wc-simple-move-list [data-ply]:not(.time-white):not(.time-black), [data-ply].node:not(.time-white):not(.time-black), span.node-highlight-content, .move-text-component",
+	)
 }
 
 export const getMoveCount = () => queryMoveNodes().length
 
-export const getFen = () => {
-	let fen_string = ""
-	for (var y = 8; y >= 1; y--) {
-		for (var x = 1; x <= 8; x++) {
-			if (x == 1 && y != 8) fen_string += "/"
-
-			let piece: string = null
-			const position = `${x}${y}`
-
-			const classes = document.querySelectorAll(`.piece.square-${position}`)[0]?.classList ?? null
-			if (classes !== null) {
-				for (var item of (classes as any).values() as string[]) {
-					if (item.length == 2) {
-						piece = item
-					}
-				}
+const getPieceMap = (): Record<string, string> => {
+	const map: Record<string, string> = {}
+	const nodes = document.querySelectorAll(".piece")
+	for (const el of Array.from(nodes)) {
+		let sq: string | null = null
+		let pc: string | null = null
+		for (const cls of Array.from(el.classList)) {
+			if (cls.startsWith("square-") && cls.length === 9) {
+				sq = cls.slice(7)
+			} else if (cls.length === 2 && (cls[0] === "w" || cls[0] === "b")) {
+				pc = cls
 			}
+		}
+		if (sq && pc) map[sq] = pc
+	}
+	return map
+}
 
-			if (piece === null) {
-				let previous_char = fen_string.split("").pop()
-				if (!isNaN(Number(previous_char))) {
-					fen_string = fen_string.substring(0, fen_string.length - 1)
-					fen_string += Number(previous_char) + 1
-				} else {
-					fen_string += "1"
-				}
-			} else if (piece.split("")[0] === "b") {
-				fen_string += piece.split("")[1]
-			} else if (piece.split("")[0] === "w") {
-				fen_string += piece.split("")[1].toUpperCase()
+const inferTurnFromHighlights = (pieceMap: Record<string, string>): "w" | "b" | null => {
+	const highlights = document.querySelectorAll("wc-chess-board .highlight, chess-board .highlight, .highlight")
+	for (const el of Array.from(highlights)) {
+		for (const cls of Array.from(el.classList)) {
+			if (cls.startsWith("square-") && cls.length === 9) {
+				const sq = cls.slice(7)
+				const pc = pieceMap[sq]
+				if (pc && pc[0] === "w") return "b"
+				if (pc && pc[0] === "b") return "w"
 			}
 		}
 	}
+	return null
+}
 
-	const turn = getMoveCount() % 2 === 0 ? "w" : "b"
-	return `${fen_string} ${turn}`
+const inferCastlingFlags = (pieceMap: Record<string, string>): string => {
+	let flags = ""
+	if (pieceMap["51"] === "wk") {
+		if (pieceMap["81"] === "wr") flags += "K"
+		if (pieceMap["11"] === "wr") flags += "Q"
+	}
+	if (pieceMap["58"] === "bk") {
+		if (pieceMap["88"] === "br") flags += "k"
+		if (pieceMap["18"] === "br") flags += "q"
+	}
+	return flags || "-"
+}
+
+/**
+ * Returns a fast, rock-solid fingerprint of the current board position so move detection
+ * works even when Chess.com hides or restructures the move list on mobile WebView.
+ */
+export const getBoardKey = (): string => {
+	const pieceMap = getPieceMap()
+	const keys = Object.keys(pieceMap).sort()
+	if (keys.length === 0) return ""
+	const placement = keys.map((k) => `${k}:${pieceMap[k]}`).join(",")
+	const turn = inferTurnFromHighlights(pieceMap) ?? (getMoveCount() % 2 === 0 ? "w" : "b")
+	return `${turn}|${getMoveCount()}|${placement}`
+}
+
+export const getFen = () => {
+	const pieceMap = getPieceMap()
+	let fen_string = ""
+	for (let y = 8; y >= 1; y--) {
+		let empty = 0
+		for (let x = 1; x <= 8; x++) {
+			if (x === 1 && y !== 8) fen_string += "/"
+			const piece = pieceMap[`${x}${y}`] ?? null
+			if (piece === null) {
+				empty++
+			} else {
+				if (empty > 0) {
+					fen_string += `${empty}`
+					empty = 0
+				}
+				fen_string += piece[0] === "b" ? piece[1] : piece[1].toUpperCase()
+			}
+		}
+		if (empty > 0) fen_string += `${empty}`
+	}
+
+	const count = getMoveCount()
+	const turn = inferTurnFromHighlights(pieceMap) ?? (count % 2 === 0 ? "w" : "b")
+	const castling = inferCastlingFlags(pieceMap)
+	const fullMove = Math.max(1, Math.floor(count / 2) + 1)
+	return `${fen_string} ${turn} ${castling} - 0 ${fullMove}`
 }
 
 const getMoves = () => {
-	const moves = []
+	const moves: string[] = []
 	const moveDivs = queryMoveNodes()
 	for (const moveDiv of Array.from(moveDivs)) {
 		const piece = moveDiv.children[0]?.getAttribute("data-figurine") ?? ""
-		const mv = (moveDiv.textContent ?? "").trim()
-		if (!mv) continue
+		const mv = (moveDiv.textContent ?? "").replace(/\s+/g, "").trim()
+		if (!mv || /^\d+\.+$/.test(mv)) continue
 		moves.push(mv.endsWith("=") ? mv + piece : piece + mv)
 	}
 	return moves.join(" ")
 }
 
-export const getChess = (forcedGamemode: string = null) => {
-	const gamemode = (forcedGamemode ?? (document.getElementById("cc-current-gamemode") as HTMLSpanElement).innerText) === "Standard"
+export const getChess = (forcedGamemode: string | null = null) => {
+	const modeEl = document.getElementById("cc-current-gamemode") as HTMLSpanElement | null
+	const gamemode = (forcedGamemode ?? modeEl?.innerText ?? "Standard") === "Standard"
 
-	const moves = gamemode ? getMoves() : getFen()
-	if (moves.length === 0) throw new Error("No game found")
+	const pieceMap = getPieceMap()
+	const hasBoard = Object.keys(pieceMap).length > 0
 
-	const chess = new Chess()
-	try {
-		if (!gamemode) chess.load(moves)
-		else chess.loadPgn(moves)
-		return chess
-	} catch {
-		if (gamemode) {
-			const chess2 = new Chess()
+	if (gamemode) {
+		const moves = getMoves()
+		if (moves.length > 0) {
+			const chess = new Chess()
 			try {
-				chess2.load(getFen())
-				return chess2
+				chess.loadPgn(moves)
+				// Sanity-check move-list turn against live board highlight turn so stale/partial move lists never desync.
+				const liveTurn = inferTurnFromHighlights(pieceMap)
+				if (!liveTurn || chess.turn() === liveTurn) {
+					return chess
+				}
 			} catch {
-				throw new Error("No game found")
+				// Fall through to live DOM FEN extraction below.
 			}
 		}
+	}
+
+	if (!hasBoard) throw new Error("No game found")
+	const fen = getFen()
+	const chess = new Chess()
+	try {
+		chess.load(fen)
+		return chess
+	} catch {
 		throw new Error("No game found")
 	}
 }

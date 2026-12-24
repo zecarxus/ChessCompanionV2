@@ -15,23 +15,18 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * High-efficiency background 8x8 board detector & tracker fed by MediaProjection.
+ * Ultra-fast background 8x8 occupancy scanner fed by MediaProjection.
  *
- * Key optimizations & cross-app compatibility:
- * - Runs completely on a dedicated HandlerThread with direct ByteBuffer sampling
- *   (zero Bitmap allocations and zero main-thread stutter).
- * - Uses 2D horizontal + vertical checkerboard edge detection across full-width,
- *   padded, and landscape/tablet board layouts (Chess.com, Lichess, browsers, etc.).
- * - Tracks board shifts smoothly via [onBoundsChanged] when pages scroll or layouts resize.
- * - Suppresses self-overlay contamination via [notifyOverlayUpdated] so our own red/green
- *   boxes and arrows never trigger phantom move deltas.
- * - Keeps the VirtualDisplay alive across Pause/Resume cycles (Android 14 safe).
+ * Detects piece occupancy and piece color (White vs Black) inside each square by
+ * comparing inner-grid pixels against each square's own corner background RGB —
+ * completely immune to Chess.com/Lichess yellow last-move highlights, board themes,
+ * and our own red/green outer box borders & emerald arrows.
  */
 class ScreenBoardScanner(
 	@Volatile private var screenWidth: Int,
 	@Volatile private var screenHeight: Int,
 	@Volatile private var densityDpi: Int,
-	private val onDeltaDetected: (changedSquares: Set<String>) -> Unit,
+	private val onOccupancyFrame: (occupied: BooleanArray, isWhitePiece: BooleanArray) -> Unit,
 	private val onBoardDetected: (RectF) -> Unit,
 	private val onBoundsChanged: (RectF) -> Unit = {},
 	private val onBoardLost: () -> Unit = {},
@@ -47,20 +42,21 @@ class ScreenBoardScanner(
 	@Volatile private var released = false
 	@Volatile private var manualBounds: RectF? = null
 	@Volatile private var sideColor: SideColor = SideColor.WHITE
-	@Volatile private var pendingResetBaseline: Boolean = false
+	@Volatile private var lastSentSignature: String = ""
 
-	private var lastFrameSquares: DoubleArray? = null
 	private var activeBoundsCache: RectF? = null
 	private var boardVisible: Boolean = false
 	private var missingFrames: Int = 0
-	private var scaledW: Int = 0
-	private var scaledH: Int = 0
+	private val occBuffer = BooleanArray(64)
+	private val whiteBuffer = BooleanArray(64)
+	private val sigBuilder = StringBuilder(130)
 
 	private val scanRunnable = object : Runnable {
 		override fun run() {
 			if (!scanning || released) return
 			processLatestFrame()
-			val nextDelay = if (boardVisible) 350L else 900L
+			// Fast 120ms polling when board is visible (< 1.5ms CPU per frame), light 700ms when searching.
+			val nextDelay = if (boardVisible) 120L else 700L
 			workerHandler?.postDelayed(this, nextDelay)
 		}
 	}
@@ -75,20 +71,16 @@ class ScreenBoardScanner(
 
 	fun setBounds(bounds: RectF?) {
 		manualBounds = bounds?.let { RectF(it) }
-		pendingResetBaseline = true
+		lastSentSignature = ""
 	}
 
 	fun setOrientation(color: SideColor) {
 		sideColor = color
-		pendingResetBaseline = true
+		lastSentSignature = ""
 	}
 
-	/**
-	 * Call whenever the overlay draws a new best move (red/green boxes or arrow) so
-	 * the next captured frame refreshes the clean baseline instead of firing a false delta.
-	 */
-	fun notifyOverlayUpdated() {
-		pendingResetBaseline = true
+	fun forceEmitNextFrame() {
+		lastSentSignature = ""
 	}
 
 	fun attachAndStart(projection: MediaProjection) {
@@ -104,7 +96,7 @@ class ScreenBoardScanner(
 				},
 				mainHandler,
 			)
-			createOrResizeDisplay(projection)
+			createDisplay(projection)
 		}
 		resume()
 	}
@@ -116,14 +108,12 @@ class ScreenBoardScanner(
 		densityDpi = newDpi
 		manualBounds = null
 		activeBoundsCache = null
-		pendingResetBaseline = true
+		lastSentSignature = ""
 
 		val vd = virtualDisplay ?: return
-		val nextW = computeScaledWidth(newWidth)
-		val nextH = computeScaledHeight(newHeight)
+		val nextW = max(360, newWidth / 2)
+		val nextH = max(360, newHeight / 2)
 		val nextDpi = max(120, newDpi / 2)
-		scaledW = nextW
-		scaledH = nextH
 		workerHandler?.post {
 			val oldReader = imageReader
 			val nextReader = ImageReader.newInstance(nextW, nextH, PixelFormat.RGBA_8888, 2)
@@ -140,18 +130,17 @@ class ScreenBoardScanner(
 
 	fun resume() {
 		ensureWorker()
-		if (released) return
-		if (scanning) return
+		if (released || scanning) return
 		scanning = true
-		pendingResetBaseline = true
+		lastSentSignature = ""
 		workerHandler?.removeCallbacks(scanRunnable)
-		workerHandler?.postDelayed(scanRunnable, 450L)
+		workerHandler?.postDelayed(scanRunnable, 200L)
 	}
 
 	fun pause() {
 		scanning = false
 		workerHandler?.removeCallbacks(scanRunnable)
-		pendingResetBaseline = true
+		lastSentSignature = ""
 		boardVisible = false
 		missingFrames = 0
 	}
@@ -164,27 +153,20 @@ class ScreenBoardScanner(
 		virtualDisplay = null
 		val ir = imageReader
 		imageReader = null
-		try {
-			vd?.release()
-		} catch (_: Exception) {}
-		try {
-			ir?.close()
-		} catch (_: Exception) {}
+		try { vd?.release() } catch (_: Exception) {}
+		try { ir?.close() } catch (_: Exception) {}
 		workerThread?.quitSafely()
 		workerThread = null
 		workerHandler = null
-		lastFrameSquares = null
 		activeBoundsCache = null
 		boardVisible = false
 		missingFrames = 0
 		projectionAttached = false
 	}
 
-	private fun createOrResizeDisplay(projection: MediaProjection) {
-		val w = computeScaledWidth(screenWidth)
-		val h = computeScaledHeight(screenHeight)
-		scaledW = w
-		scaledH = h
+	private fun createDisplay(projection: MediaProjection) {
+		val w = max(360, screenWidth / 2)
+		val h = max(360, screenHeight / 2)
 		val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
 		imageReader = reader
 		virtualDisplay = projection.createVirtualDisplay(
@@ -198,9 +180,6 @@ class ScreenBoardScanner(
 			workerHandler,
 		)
 	}
-
-	private fun computeScaledWidth(fullW: Int): Int = max(360, fullW / 2)
-	private fun computeScaledHeight(fullH: Int): Int = max(360, fullH / 2)
 
 	private fun processLatestFrame() {
 		val reader = imageReader ?: return
@@ -243,10 +222,10 @@ class ScreenBoardScanner(
 			}
 
 			if (activeBounds == null) {
-				lastFrameSquares = null
+				lastSentSignature = ""
 				if (boardVisible) {
 					missingFrames++
-					if (missingFrames >= 3) {
+					if (missingFrames >= 4) {
 						boardVisible = false
 						missingFrames = 0
 						activeBoundsCache = null
@@ -258,15 +237,16 @@ class ScreenBoardScanner(
 
 			missingFrames = 0
 			val prevBounds = activeBoundsCache
-			if (!boardVisible) {
+			val newlyDetected = !boardVisible
+			if (newlyDetected) {
 				boardVisible = true
 				activeBoundsCache = RectF(activeBounds)
-				pendingResetBaseline = true
+				lastSentSignature = ""
 				val report = RectF(activeBounds)
 				mainHandler.post { onBoardDetected(report) }
 			} else if (prevBounds == null || boundsDiffer(prevBounds, activeBounds, 10f)) {
 				activeBoundsCache = RectF(activeBounds)
-				pendingResetBaseline = true
+				lastSentSignature = ""
 				val report = RectF(activeBounds)
 				mainHandler.post { onBoundsChanged(report) }
 			}
@@ -277,33 +257,136 @@ class ScreenBoardScanner(
 				activeBounds.right / scaleX,
 				activeBounds.bottom / scaleY,
 			)
-			val signatures = sampleSquareSignatures(buffer, rowStride, pixelStride, w, h, imgBounds)
+			sampleBoardOccupancy(buffer, rowStride, pixelStride, w, h, imgBounds, occBuffer, whiteBuffer)
 
-			val prev = lastFrameSquares
-			lastFrameSquares = signatures
-
-			if (pendingResetBaseline || prev == null) {
-				pendingResetBaseline = false
-				return
-			}
-
-			val changed = mutableSetOf<String>()
+			sigBuilder.setLength(0)
 			for (i in 0 until 64) {
-				val delta = abs(signatures[i] - prev[i])
-				if (delta > 16.5) {
-					changed.add(indexToSquare(i))
-				}
+				sigBuilder.append(
+					when {
+						!occBuffer[i] -> '.'
+						whiteBuffer[i] -> 'W'
+						else -> 'B'
+					},
+				)
 			}
-
-			// 2 = normal move/capture, 3 = en passant capture, 4 = castling
-			if (changed.size == 2 || changed.size == 3 || changed.size == 4) {
-				val snapshot = changed.toSet()
-				mainHandler.post { onDeltaDetected(snapshot) }
+			val sig = sigBuilder.toString()
+			if (newlyDetected || sig != lastSentSignature) {
+				lastSentSignature = sig
+				val occCopy = occBuffer.copyOf()
+				val whiteCopy = whiteBuffer.copyOf()
+				mainHandler.post { onOccupancyFrame(occCopy, whiteCopy) }
 			}
 		} catch (_: Exception) {
 			// Skip transient frame acquisition errors
 		} finally {
 			image.close()
+		}
+	}
+
+	private fun isOverlayPixel(r: Int, g: Int, b: Int): Boolean {
+		// Emerald arrow/box (#10b981) or red source box (#ef4444)
+		val isEmerald = g > 145 && r < 85 && b > 90 && b < 175
+		val isRedBox = r > 205 && g < 110 && b < 110
+		return isEmerald || isRedBox
+	}
+
+	/**
+	 * Outputs occupancy & piece color in FEN square order (index 0 = a8, 63 = h1),
+	 * independent of White/Black board orientation.
+	 */
+	private fun sampleBoardOccupancy(
+		buf: ByteBuffer,
+		rowStride: Int,
+		pixelStride: Int,
+		w: Int,
+		h: Int,
+		bounds: RectF,
+		outOcc: BooleanArray,
+		outWhite: BooleanArray,
+	) {
+		val cellW = bounds.width() / 8f
+		val cellH = bounds.height() / 8f
+		val whitePerspective = sideColor == SideColor.WHITE
+		val limit = buf.limit()
+
+		for (visRow in 0 until 8) {
+			val sqTop = bounds.top + visRow * cellH
+			for (visCol in 0 until 8) {
+				val sqLeft = bounds.left + visCol * cellW
+
+				// Estimate square's true background RGB from 4 inner corners (avoids outer box border & piece center).
+				var bgR = 0
+				var bgG = 0
+				var bgB = 0
+				var bgCount = 0
+				val cornerFracs = floatArrayOf(0.19f, 0.81f)
+				for (fy in cornerFracs) {
+					val py = (sqTop + fy * cellH).toInt().coerceIn(0, h - 1)
+					for (fx in cornerFracs) {
+						val px = (sqLeft + fx * cellW).toInt().coerceIn(0, w - 1)
+						val off = py * rowStride + px * pixelStride
+						if (off >= 0 && off + 2 < limit) {
+							val r = buf.get(off).toInt() and 0xFF
+							val g = buf.get(off + 1).toInt() and 0xFF
+							val b = buf.get(off + 2).toInt() and 0xFF
+							if (!isOverlayPixel(r, g, b)) {
+								bgR += r; bgG += g; bgB += b; bgCount++
+							}
+						}
+					}
+				}
+				if (bgCount > 0) {
+					bgR /= bgCount; bgG /= bgCount; bgB /= bgCount
+				}
+
+				// Sample a 7x7 inner grid avoiding the outer red/green box border (0.20..0.80).
+				var totalSamples = 0
+				var piecePixels = 0
+				var pieceLumaSum = 0.0
+				var minLuma = 255.0
+				var maxLuma = 0.0
+				var brightestPieceLuma = 0.0
+
+				for (gy in 0..6) {
+					val fy = 0.22f + gy * (0.56f / 6f)
+					val py = (sqTop + fy * cellH).toInt().coerceIn(0, h - 1)
+					for (gx in 0..6) {
+						val fx = 0.22f + gx * (0.56f / 6f)
+						val px = (sqLeft + fx * cellW).toInt().coerceIn(0, w - 1)
+						val off = py * rowStride + px * pixelStride
+						if (off < 0 || off + 2 >= limit) continue
+						val r = buf.get(off).toInt() and 0xFF
+						val g = buf.get(off + 1).toInt() and 0xFF
+						val b = buf.get(off + 2).toInt() and 0xFF
+						if (isOverlayPixel(r, g, b)) continue
+
+						totalSamples++
+						val luma = 0.299 * r + 0.587 * g + 0.114 * b
+						if (luma < minLuma) minLuma = luma
+						if (luma > maxLuma) maxLuma = luma
+
+						val manhattan = abs(r - bgR) + abs(g - bgG) + abs(b - bgB)
+						if (bgCount == 0 || manhattan > 42) {
+							piecePixels++
+							pieceLumaSum += luma
+							if (luma > brightestPieceLuma) brightestPieceLuma = luma
+						}
+					}
+				}
+
+				val lumaSpread = maxLuma - minLuma
+				val pieceRatio = if (totalSamples > 0) piecePixels.toDouble() / totalSamples else 0.0
+				val occupied = pieceRatio >= 0.15 && lumaSpread >= 38.0
+				val avgPieceLuma = if (piecePixels > 0) pieceLumaSum / piecePixels else 0.0
+				// White pieces have bright inner fill (high brightest core + higher mean luma); Black pieces stay dark.
+				val isWhitePiece = occupied && (brightestPieceLuma >= 210.0 || avgPieceLuma >= 145.0)
+
+				val fenRow = if (whitePerspective) visRow else 7 - visRow
+				val fenCol = if (whitePerspective) visCol else 7 - visCol
+				val fenIdx = fenRow * 8 + fenCol
+				outOcc[fenIdx] = occupied
+				outWhite[fenIdx] = isWhitePiece
+			}
 		}
 	}
 
@@ -332,9 +415,6 @@ class ScreenBoardScanner(
 		return 0.299 * r + 0.587 * g + 0.114 * b
 	}
 
-	/**
-	 * Verifies 2D checkerboard contrast strictly within [bounds] (both horizontal and vertical alternation).
-	 */
 	private fun hasBoardContrast(
 		buf: ByteBuffer,
 		rowStride: Int,
@@ -366,50 +446,6 @@ class ScreenBoardScanner(
 		return colHits >= 1
 	}
 
-	/**
-	 * Samples inner center region of each square (avoiding outer borders where our red/green boxes draw).
-	 */
-	private fun sampleSquareSignatures(
-		buf: ByteBuffer,
-		rowStride: Int,
-		pixelStride: Int,
-		w: Int,
-		h: Int,
-		bounds: RectF,
-	): DoubleArray {
-		val sigs = DoubleArray(64)
-		val cellW = bounds.width() / 8f
-		val cellH = bounds.height() / 8f
-		val r = max(2, (min(cellW, cellH) * 0.22f).toInt())
-		val step = max(2, r / 3)
-		for (row in 0 until 8) {
-			val cy = (bounds.top + (row + 0.5f) * cellH).toInt()
-			for (col in 0 until 8) {
-				val cx = (bounds.left + (col + 0.5f) * cellW).toInt()
-				var sum = 0.0
-				var count = 0
-				var dy = -r
-				while (dy <= r) {
-					var dx = -r
-					while (dx <= r) {
-						sum += lumaAt(buf, rowStride, pixelStride, cx + dx, cy + dy, w, h)
-						count++
-						dx += step
-					}
-					dy += step
-				}
-				sigs[row * 8 + col] = if (count > 0) sum / count else 0.0
-			}
-		}
-		return sigs
-	}
-
-	/**
-	 * 2D checkerboard edge detector supporting:
-	 * - Full-width portrait boards (Chess.com, Lichess mobile)
-	 * - Slightly padded/inset boards (mobile browsers, themed chess apps)
-	 * - Centered landscape / tablet boards
-	 */
 	private fun detectBoardBounds(
 		buf: ByteBuffer,
 		rowStride: Int,
@@ -449,7 +485,7 @@ class ScreenBoardScanner(
 		var runStart = -1
 		var bestStart = -1
 		var bestEnd = -1
-		var missAllowed = 1
+		val missAllowed = 1
 		var missCount = 0
 
 		for (i in 0 until rows) {
@@ -474,7 +510,6 @@ class ScreenBoardScanner(
 
 		if (bestStart < 0) return null
 		val bandHeight = (bestEnd - bestStart + stepY).toFloat()
-		// Must be roughly square (tolerate minor padding/coordinates bar)
 		val ratio = bandHeight / size
 		if (ratio < 0.78f || ratio > 1.24f) return null
 
@@ -482,7 +517,6 @@ class ScreenBoardScanner(
 		val top = (centerY - size / 2f).coerceIn(0f, max(0f, h - size))
 		val candidate = RectF(left, top, right, top + size)
 
-		// Confirm vertical alternation so striped UI lists never false-trigger
 		var colHits = 0
 		for (frac in floatArrayOf(0.25f, 0.5f, 0.75f)) {
 			val x = (candidate.left + candidate.width() * frac).toInt()
@@ -555,13 +589,5 @@ class ScreenBoardScanner(
 			prevLuma = curLuma
 		}
 		return if (alternatingCount >= 5) diffSum / 7.0 else 0.0
-	}
-
-	private fun indexToSquare(index: Int): String {
-		val row = index / 8
-		val col = index % 8
-		val file = if (sideColor == SideColor.WHITE) ('a' + col) else ('h' - col)
-		val rank = if (sideColor == SideColor.WHITE) (8 - row) else (row + 1)
-		return "$file$rank"
 	}
 }

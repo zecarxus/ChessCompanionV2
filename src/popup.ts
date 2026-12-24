@@ -2,7 +2,7 @@ import type { Chess } from "chess.js"
 import copy from "copy-to-clipboard"
 import { areArrowsHidden, clearArrows, hideArrows, renderArrows, showArrows, type ArrowDrawItem } from "./arrows.js"
 import { getChess } from "./content.js"
-import { info, setMaxDepth, setMultilines, startEval, stopEval, updateEngine } from "./engine.js"
+import { info, recheckTurnNow, setMaxDepth, setMultilines, startEval, stopEval, updateEngine } from "./engine.js"
 import { toast } from "./util.js"
 
 const inactiveColor = "#7286D3"
@@ -385,6 +385,10 @@ export const loadPopup = () => {
 	const blackButton = document.getElementById("cc-black-button") as HTMLButtonElement
 
 	const drawCurrentArrows = () => {
+		if (info.waitingForOpponent) {
+			clearArrows()
+			return
+		}
 		if (!info.lines) return
 		const parse = (evaluation: string) => {
 			const e = (() => {
@@ -426,6 +430,7 @@ export const loadPopup = () => {
 
 	const saveColor = () => {
 		localStorage.setItem("cc-popup-color", currentColor.innerText)
+		recheckTurnNow()
 		drawCurrentArrows()
 	}
 	whiteButton.addEventListener("click", () => {
@@ -542,6 +547,13 @@ export const loadPopup = () => {
 			startButton.innerText = "Stop hack"
 			startButton.style.backgroundColor = activeColor
 			startEval(chess, () => {
+				if (info.waitingForOpponent) {
+					currentBM.innerText = "Waiting..."
+					currentEval.innerText = info.evaluation || "0"
+					currentDepth.innerText = "—"
+					clearArrows()
+					return
+				}
 				currentBM.innerText = info?.lines[0]?.moves?.[0] ?? "N/A"
 				currentEval.innerText = info.evaluation
 				currentDepth.innerText = info.cloud ? `${info.depth} (cloud)` : `${info.depth}`
