@@ -12,9 +12,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
@@ -38,14 +40,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 /**
  * Mode 2 foreground overlay service with full feature parity:
- * - Transparent click-through multi-PV arrow overlay over ANY chess app
- * - Draggable floating bubble & draggable control panel
- * - SharedPreferences persistence (mirrors PC localStorage)
- * - MediaProjection 8x8 board delta tracking + ChessState (FEN/PGN/castling/en passant/undo/reset)
- * - Lichess cloud eval with automatic fallback to local headless Stockfish 10 WASM/ASM
+ * - Full-screen cutout-safe click-through red/green target boxes + multi-PV arrows over ANY app
+ * - Background 2D checkerboard detector with live bounds tracking & self-overlay suppression
+ * - Draggable circular floating bubble & rounded control panel (density-scaled)
+ * - SharedPreferences persistence, ChessState validation (normal/capture/en passant/castling)
+ * - Cached Lichess cloud eval with fast fallback to persistent local Stockfish 10 WASM/ASM
  */
 class OverlayService : Service() {
 
@@ -75,6 +78,7 @@ class OverlayService : Service() {
 
 	private val settings = OverlaySettings()
 	private var lastEval: EvalResult? = null
+	private var lastDrawnBestMove: String? = null
 	private var isScanning: Boolean = false
 	private var isStopping: Boolean = false
 	private var evalJobToken: Int = 0
@@ -89,7 +93,25 @@ class OverlayService : Service() {
 	private var multiLineText: TextView? = null
 	private var maxDepthText: TextView? = null
 	private var startBtn: Button? = null
+	private var hideArrowsBtn: Button? = null
 	private var fenInputView: EditText? = null
+
+	private fun dp(v: Float): Int = (v * resources.displayMetrics.density).toInt()
+
+	private fun roundedBg(color: Int, radiusDp: Float, strokeColor: Int = 0, strokeDp: Float = 0f) =
+		GradientDrawable().apply {
+			setColor(color)
+			cornerRadius = dp(radiusDp).toFloat()
+			if (strokeColor != 0 && strokeDp > 0f) {
+				setStroke(dp(strokeDp), strokeColor)
+			}
+		}
+
+	private fun circleBg(color: Int) = GradientDrawable().apply {
+		shape = GradientDrawable.OVAL
+		setColor(color)
+		setStroke(dp(1.5f), Color.argb(140, 0, 0, 0))
+	}
 
 	override fun onCreate() {
 		super.onCreate()
@@ -131,7 +153,7 @@ class OverlayService : Service() {
 			intent?.getParcelableExtra(EXTRA_RESULT_DATA)
 		}
 
-		if (resultCode == Activity.RESULT_OK && resultData != null) {
+		if (mediaProjection == null && resultCode == Activity.RESULT_OK && resultData != null) {
 			val projMgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
 			mediaProjection = projMgr.getMediaProjection(resultCode, resultData)
 		}
@@ -140,11 +162,39 @@ class OverlayService : Service() {
 		return START_STICKY
 	}
 
+	override fun onConfigurationChanged(newConfig: Configuration) {
+		super.onConfigurationChanged(newConfig)
+		val metrics = getScreenMetrics()
+		scanner?.updateDisplaySize(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
+		val defaultSize = minOf(metrics.widthPixels, metrics.heightPixels).toFloat()
+		val defaultLeft = (metrics.widthPixels - defaultSize) / 2f
+		val defaultTop = (metrics.heightPixels - defaultSize) / 2f
+		settings.boardBounds = RectF(defaultLeft, defaultTop, defaultLeft + defaultSize, defaultTop + defaultSize)
+		lastDrawnBestMove = null
+		redrawArrows()
+
+		panelView?.let { panel ->
+			panelParams.width = (metrics.widthPixels * 0.88f).toInt().coerceAtMost(dp(340f))
+			panelParams.x = panelParams.x.coerceIn(0, (metrics.widthPixels - panelParams.width).coerceAtLeast(0))
+			panelParams.y = panelParams.y.coerceIn(0, (metrics.heightPixels - dp(80f)).coerceAtLeast(0))
+			try {
+				windowManager.updateViewLayout(panel, panelParams)
+			} catch (_: Exception) {}
+		}
+		bubbleView?.let { bubble ->
+			bubbleParams.x = bubbleParams.x.coerceIn(0, (metrics.widthPixels - bubbleParams.width).coerceAtLeast(0))
+			bubbleParams.y = bubbleParams.y.coerceIn(0, (metrics.heightPixels - bubbleParams.height).coerceAtLeast(0))
+			try {
+				windowManager.updateViewLayout(bubble, bubbleParams)
+			} catch (_: Exception) {}
+		}
+	}
+
 	override fun onBind(intent: Intent?): IBinder? = null
 
 	override fun onDestroy() {
 		super.onDestroy()
-		scanner?.stop()
+		scanner?.release()
 		stockfish?.destroy()
 		mediaProjection?.stop()
 		serviceScope.cancel()
@@ -201,6 +251,16 @@ class OverlayService : Service() {
 			WindowManager.LayoutParams.TYPE_PHONE
 		}
 
+	private fun applyFullscreenCutoutFlags(params: WindowManager.LayoutParams) {
+		params.flags = params.flags or
+			WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+			WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+			params.layoutInDisplayCutoutMode =
+				WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+		}
+	}
+
 	private fun getScreenMetrics(): DisplayMetrics {
 		val metrics = DisplayMetrics()
 		@Suppress("DEPRECATION")
@@ -212,66 +272,72 @@ class OverlayService : Service() {
 		if (bubbleView != null) return
 		val metrics = getScreenMetrics()
 		if (settings.boardBounds == null) {
-			val defaultSize = metrics.widthPixels.toFloat()
+			val defaultSize = minOf(metrics.widthPixels, metrics.heightPixels).toFloat()
+			val defaultLeft = (metrics.widthPixels - defaultSize) / 2f
 			val defaultTop = (metrics.heightPixels - defaultSize) / 2f
-			settings.boardBounds = RectF(0f, defaultTop, defaultSize, defaultTop + defaultSize)
+			settings.boardBounds = RectF(defaultLeft, defaultTop, defaultLeft + defaultSize, defaultTop + defaultSize)
 		}
 
-		// 1. Click-through arrow layer
+		// 1. Full-screen click-through red/green box + arrow layer
 		arrowOverlay = ArrowOverlayView(this)
 		val arrowParams = WindowManager.LayoutParams(
 			WindowManager.LayoutParams.MATCH_PARENT,
 			WindowManager.LayoutParams.MATCH_PARENT,
 			overlayWindowType(),
 			WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-				WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-				WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+				WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
 			PixelFormat.TRANSLUCENT,
-		)
+		).apply {
+			gravity = Gravity.TOP or Gravity.START
+			x = 0
+			y = 0
+			applyFullscreenCutoutFlags(this)
+		}
 		windowManager.addView(arrowOverlay, arrowParams)
 
-		// 2. Draggable floating toggle bubble
+		// 2. Draggable circular floating toggle bubble
+		val bubbleSize = dp(48f)
 		val bubble = TextView(this).apply {
 			text = "CC"
-			textSize = 14f
+			textSize = 13f
 			gravity = Gravity.CENTER
-			setTextColor(Color.rgb(11, 13, 16))
-			setBackgroundColor(Color.rgb(16, 185, 129))
-			setPadding(24, 24, 24, 24)
-			alpha = 0.92f
+			setTextColor(Color.WHITE)
+			background = circleBg(Color.rgb(46, 51, 58))
+			alpha = 0.94f
 		}
 		bubbleParams = WindowManager.LayoutParams(
-			114,
-			114,
+			bubbleSize,
+			bubbleSize,
 			overlayWindowType(),
 			WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
 			PixelFormat.TRANSLUCENT,
 		).apply {
 			gravity = Gravity.TOP or Gravity.START
-			x = 24
-			y = 240
+			x = dp(12f)
+			y = dp(110f)
 		}
 		attachDragAndClick(bubble, bubbleParams) { togglePanel() }
 		bubbleView = bubble
 		windowManager.addView(bubble, bubbleParams)
 
 		// 3. Draggable expandable control panel preserving all original features
+		val panelWidth = (metrics.widthPixels * 0.88f).toInt().coerceAtMost(dp(340f))
 		panelView = buildControlPanel()
 		panelView?.visibility = View.GONE
 		panelParams = WindowManager.LayoutParams(
-			(metrics.widthPixels * 0.88f).toInt().coerceAtMost(840),
+			panelWidth,
 			WindowManager.LayoutParams.WRAP_CONTENT,
 			overlayWindowType(),
 			WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
 			PixelFormat.TRANSLUCENT,
 		).apply {
 			gravity = Gravity.TOP or Gravity.START
-			x = ((metrics.widthPixels - (metrics.widthPixels * 0.88f).toInt().coerceAtMost(840)) / 2).coerceAtLeast(0)
-			y = 120
+			x = ((metrics.widthPixels - panelWidth) / 2).coerceAtLeast(0)
+			y = dp(72f)
 		}
 		windowManager.addView(panelView, panelParams)
 
-		// 4. Screen scanner wired to ChessState move tracker & auto-start on chessboard detection
+		// 4. Background screen scanner wired to validated ChessState & auto-start on board detection
 		scanner = ScreenBoardScanner(
 			screenWidth = metrics.widthPixels,
 			screenHeight = metrics.heightPixels,
@@ -283,6 +349,7 @@ class OverlayService : Service() {
 							val pair = changed.toList()
 							chessState.applyDeltaPair(pair[0], pair[1])
 						}
+						3 -> chessState.applyEnPassantDelta(changed)
 						4 -> chessState.applyCastlingDelta(changed)
 						else -> null
 					}
@@ -291,23 +358,25 @@ class OverlayService : Service() {
 						fenInputView?.setText(fen)
 						statusText?.text = "Tracked move: $moveUci"
 						evaluatePosition(fen)
-					} else {
-						statusText?.text = "Delta ${changed.joinToString("/")} — tap Undo or enter FEN if out of sync."
 					}
 				}
 			},
 			onBoardDetected = { bounds ->
 				serviceScope.launch {
-					settings.boardBounds = bounds
+					settings.boardBounds = RectF(bounds)
 					savePrefs()
 					isScanning = true
-					bubbleView?.setBackgroundColor(Color.rgb(16, 185, 129))
-					bubbleView?.setTextColor(Color.rgb(11, 13, 16))
-					startBtn?.text = "Stop hack"
-					startBtn?.setBackgroundColor(Color.rgb(210, 0, 26))
-					startBtn?.setTextColor(Color.WHITE)
+					updateBubbleActive(true)
+					updateStartButton(true)
 					statusText?.text = "Chessboard detected — engine started."
 					evaluatePosition(chessState.toFen())
+				}
+			},
+			onBoundsChanged = { bounds ->
+				serviceScope.launch {
+					settings.boardBounds = RectF(bounds)
+					savePrefs()
+					redrawArrows()
 				}
 			},
 			onBoardLost = {
@@ -316,45 +385,60 @@ class OverlayService : Service() {
 					stockfish?.stop()
 					isScanning = false
 					lastEval = null
+					lastDrawnBestMove = null
 					redrawArrows()
-					bubbleView?.setBackgroundColor(Color.rgb(46, 51, 58))
-					bubbleView?.setTextColor(Color.WHITE)
-					startBtn?.text = "Start hack"
-					startBtn?.setBackgroundColor(Color.rgb(16, 185, 129))
-					startBtn?.setTextColor(Color.rgb(11, 13, 16))
+					updateBubbleActive(false)
+					updateStartButton(false)
 					statusText?.text = "Watching screen for a chessboard..."
 				}
 			},
 		).also {
 			it.setOrientation(settings.sideColor)
-			// Auto-arm screen watcher immediately once Start Screen Overlay is tapped
 			mediaProjection?.let { proj ->
-				bubbleView?.setBackgroundColor(Color.rgb(46, 51, 58))
-				bubbleView?.setTextColor(Color.WHITE)
+				updateBubbleActive(false)
 				statusText?.text = "Watching screen for a chessboard..."
 				it.setBounds(settings.boardBounds)
-				it.start(proj)
+				it.attachAndStart(proj)
 			}
 		}
+	}
+
+	private fun updateBubbleActive(active: Boolean) {
+		bubbleView?.background = circleBg(if (active) Color.rgb(16, 185, 129) else Color.rgb(46, 51, 58))
+		bubbleView?.setTextColor(if (active) Color.rgb(11, 13, 16) else Color.WHITE)
+	}
+
+	private fun updateStartButton(active: Boolean) {
+		startBtn?.text = if (active) "Stop hack" else "Start hack"
+		startBtn?.background = roundedBg(
+			if (active) Color.rgb(210, 0, 26) else Color.rgb(16, 185, 129),
+			8f,
+		)
+		startBtn?.setTextColor(if (active) Color.WHITE else Color.rgb(11, 13, 16))
 	}
 
 	private fun buildControlPanel(): LinearLayout {
 		val root = LinearLayout(this).apply {
 			orientation = LinearLayout.VERTICAL
-			setBackgroundColor(Color.argb(244, 26, 29, 33))
-			setPadding(24, 18, 24, 22)
+			background = roundedBg(
+				color = Color.argb(242, 26, 29, 33),
+				radiusDp = 14f,
+				strokeColor = Color.argb(40, 255, 255, 255),
+				strokeDp = 1f,
+			)
+			setPadding(dp(12f), dp(10f), dp(12f), dp(12f))
 		}
 
 		// Draggable header bar (replaces PC #cc-dragger)
 		val dragBar = LinearLayout(this).apply {
 			orientation = LinearLayout.HORIZONTAL
 			gravity = Gravity.CENTER_VERTICAL
-			setBackgroundColor(Color.rgb(38, 42, 48))
-			setPadding(20, 12, 12, 12)
+			background = roundedBg(Color.rgb(38, 42, 48), 9f)
+			setPadding(dp(10f), dp(6f), dp(6f), dp(6f))
 		}
 		val title = TextView(this).apply {
-			text = "ChessCompanion (drag bar)"
-			textSize = 13f
+			text = "ChessCompanion (drag)"
+			textSize = 12.5f
 			setTextColor(Color.WHITE)
 			layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
 		}
@@ -366,7 +450,7 @@ class OverlayService : Service() {
 		attachDragAndClick(dragBar, panelParams) {}
 		root.addView(dragBar)
 
-		statusText = label("Calibrate grid over board, then tap Start hack.")
+		statusText = label("Watching screen for a chessboard...")
 		root.addView(statusText)
 
 		// Game mode
@@ -429,9 +513,15 @@ class OverlayService : Service() {
 			),
 		)
 
-		// Multi lines stepper + Arrow overlay toggle
+		// Multi lines stepper + Overlay toggle
 		multiLineText = label("Multi lines: ${settings.multiLines}")
 		root.addView(multiLineText)
+		hideArrowsBtn = smallButton(if (settings.arrowsHidden) "Show" else "Hide Overlay") {
+			settings.arrowsHidden = !settings.arrowsHidden
+			hideArrowsBtn?.text = if (settings.arrowsHidden) "Show" else "Hide Overlay"
+			savePrefs()
+			redrawArrows()
+		}
 		root.addView(
 			row(
 				smallButton("-") {
@@ -448,11 +538,7 @@ class OverlayService : Service() {
 					redrawArrows()
 					if (isScanning) evaluatePosition(chessState.toFen())
 				},
-				smallButton(if (settings.arrowsHidden) "Show" else "Hide Arrows") {
-					settings.arrowsHidden = !settings.arrowsHidden
-					savePrefs()
-					redrawArrows()
-				},
+				hideArrowsBtn!!,
 			),
 		)
 
@@ -499,32 +585,29 @@ class OverlayService : Service() {
 				isStopping = true
 				startBtn?.text = "Stopping..."
 				evalJobToken++
-				scanner?.stop()
+				scanner?.pause()
 				stockfish?.stop()
 				serviceScope.launch {
 					isScanning = false
 					isStopping = false
-					startBtn?.text = "Start hack"
-					startBtn?.setBackgroundColor(Color.rgb(16, 185, 129))
-					startBtn?.setTextColor(Color.rgb(11, 13, 16))
 					lastEval = null
+					lastDrawnBestMove = null
 					redrawArrows()
-					statusText?.text = "Stopped."
+					updateBubbleActive(false)
+					updateStartButton(false)
+					statusText?.text = "Paused."
 				}
 			} else {
 				isScanning = true
-				startBtn?.text = "Stop hack"
-				startBtn?.setBackgroundColor(Color.rgb(210, 0, 26))
-				startBtn?.setTextColor(Color.WHITE)
-				mediaProjection?.let { proj ->
-					scanner?.setBounds(settings.boardBounds)
-					scanner?.setOrientation(settings.sideColor)
-					scanner?.start(proj)
-				}
+				updateBubbleActive(true)
+				updateStartButton(true)
+				scanner?.setBounds(settings.boardBounds)
+				scanner?.setOrientation(settings.sideColor)
+				scanner?.resume()
 				evaluatePosition(chessState.toFen())
 			}
 		}.apply {
-			setBackgroundColor(Color.rgb(16, 185, 129))
+			background = roundedBg(Color.rgb(16, 185, 129), 8f)
 			setTextColor(Color.rgb(11, 13, 16))
 		}
 		root.addView(startBtn)
@@ -582,12 +665,19 @@ class OverlayService : Service() {
 	private fun openCalibration() {
 		if (calibrationView != null) return
 		panelView?.visibility = View.GONE
-		val initial = settings.boardBounds ?: RectF(0f, 300f, 1000f, 1300f)
+		val metrics = getScreenMetrics()
+		val fallbackSize = minOf(metrics.widthPixels, metrics.heightPixels).toFloat()
+		val initial = settings.boardBounds ?: RectF(
+			(metrics.widthPixels - fallbackSize) / 2f,
+			(metrics.heightPixels - fallbackSize) / 2f,
+			(metrics.widthPixels + fallbackSize) / 2f,
+			(metrics.heightPixels + fallbackSize) / 2f,
+		)
 		val view = CalibrationOverlayView(
 			context = this,
 			initialBounds = initial,
 			onConfirm = { newBounds ->
-				settings.boardBounds = newBounds
+				settings.boardBounds = RectF(newBounds)
 				scanner?.setBounds(newBounds)
 				savePrefs()
 				removeSafely(calibrationView)
@@ -606,9 +696,14 @@ class OverlayService : Service() {
 			WindowManager.LayoutParams.MATCH_PARENT,
 			WindowManager.LayoutParams.MATCH_PARENT,
 			overlayWindowType(),
-			WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+			WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
 			PixelFormat.TRANSLUCENT,
-		)
+		).apply {
+			gravity = Gravity.TOP or Gravity.START
+			x = 0
+			y = 0
+			applyFullscreenCutoutFlags(this)
+		}
 		calibrationView = view
 		windowManager.addView(view, params)
 	}
@@ -632,7 +727,7 @@ class OverlayService : Service() {
 				return@launch
 			}
 
-			// Fallback to local Stockfish 10 WASM/ASM engine inside OverlayService!
+			// Fallback to persistent local Stockfish 10 WASM/ASM engine inside OverlayService
 			statusText?.text = "Running local Stockfish (${settings.engineMode.label})..."
 			stockfish?.analyze(
 				fen = fen,
@@ -660,6 +755,12 @@ class OverlayService : Service() {
 	}
 
 	private fun redrawArrows() {
+		val nextBest = if (settings.arrowsHidden) null else lastEval?.lines?.firstOrNull()?.moves?.firstOrNull()
+		if (nextBest != lastDrawnBestMove) {
+			lastDrawnBestMove = nextBest
+			// Tell scanner to refresh its baseline so our own red/green boxes & arrow never trigger a false move.
+			scanner?.notifyOverlayUpdated()
+		}
 		arrowOverlay?.update(
 			bounds = settings.boardBounds,
 			evalLines = lastEval?.lines ?: emptyList(),
@@ -679,7 +780,7 @@ class OverlayService : Service() {
 		this.text = text
 		textSize = 11.5f
 		setTextColor(Color.rgb(229, 231, 235))
-		setPadding(0, 6, 0, 2)
+		setPadding(0, dp(4f), 0, dp(1f))
 	}
 
 	private fun smallButton(text: String, onClick: () -> Unit) = Button(this).apply {
@@ -687,9 +788,14 @@ class OverlayService : Service() {
 		isAllCaps = false
 		textSize = 11.5f
 		setTextColor(Color.WHITE)
-		setBackgroundColor(Color.rgb(46, 51, 58))
+		background = roundedBg(Color.rgb(46, 51, 58), 7f)
+		minWidth = 0
+		minimumWidth = 0
+		minHeight = dp(34f)
+		minimumHeight = dp(34f)
+		setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
 		layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-			setMargins(4, 3, 4, 3)
+			setMargins(dp(2f), dp(2f), dp(2f), dp(2f))
 		}
 		setOnClickListener { onClick() }
 	}
@@ -720,7 +826,7 @@ class OverlayService : Service() {
 				MotionEvent.ACTION_MOVE -> {
 					val dx = (event.rawX - touchX).toInt()
 					val dy = (event.rawY - touchY).toInt()
-					if (kotlin.math.abs(dx) > 10 || kotlin.math.abs(dy) > 10) moved = true
+					if (abs(dx) > 10 || abs(dy) > 10) moved = true
 					params.x = startX + dx
 					params.y = startY + dy
 					val targetView = if (view === bubbleView) bubbleView else panelView

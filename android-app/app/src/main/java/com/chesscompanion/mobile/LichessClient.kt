@@ -7,6 +7,12 @@ import java.net.URLEncoder
 
 object LichessClient {
 	private const val BASE_URL = "https://lichess.org/api/cloud-eval"
+	private const val MAX_CACHE_ENTRIES = 120
+
+	private val evalCache = object : LinkedHashMap<String, EvalResult>(MAX_CACHE_ENTRIES, 0.75f, true) {
+		override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, EvalResult>?): Boolean =
+			size > MAX_CACHE_ENTRIES
+	}
 
 	fun fetchRawJson(fullUrl: String): String? {
 		val parsed = URL(fullUrl)
@@ -17,8 +23,8 @@ object LichessClient {
 
 		val conn = (parsed.openConnection() as HttpURLConnection).apply {
 			requestMethod = "GET"
-			connectTimeout = 8000
-			readTimeout = 8000
+			connectTimeout = 2000
+			readTimeout = 2500
 			setRequestProperty("Accept", "application/json")
 		}
 		return try {
@@ -33,9 +39,14 @@ object LichessClient {
 
 	fun fetchCloudEval(fen: String, multiPv: Int): EvalResult? {
 		val clampedPv = multiPv.coerceIn(1, 5)
+		val cacheKey = "$fen|$clampedPv"
+		synchronized(evalCache) {
+			evalCache[cacheKey]?.let { return it }
+		}
+
 		val encodedFen = URLEncoder.encode(fen, "UTF-8")
 		val raw = fetchRawJson("$BASE_URL?fen=$encodedFen&multiPv=$clampedPv") ?: return null
-		return try {
+		val result = try {
 			val json = JSONObject(raw)
 			if (json.has("error")) return null
 			val depth = json.optInt("depth", 0)
@@ -68,6 +79,13 @@ object LichessClient {
 		} catch (_: Exception) {
 			null
 		}
+
+		if (result != null) {
+			synchronized(evalCache) {
+				evalCache[cacheKey] = result
+			}
+		}
+		return result
 	}
 
 	fun formatScore(cp: Int?, mate: Int?): String {

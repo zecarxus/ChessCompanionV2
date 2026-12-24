@@ -1,9 +1,12 @@
 package com.chesscompanion.mobile
 
+import kotlin.math.abs
+
 /**
  * Lightweight board state tracker for Screen Overlay mode.
- * Applies 2-square (normal move/capture) and 4-square (castling) deltas detected by
- * ScreenBoardScanner, tracks FEN, move list (UCI), undo stack, and castling rights.
+ * Applies 2-square (normal move/capture), 3-square (en passant), and 4-square (castling)
+ * deltas detected by ScreenBoardScanner with pseudo-legal chess move validation so
+ * noisy pixel deltas never corrupt the tracked position.
  */
 class ChessState {
 	private val board = Array(8) { CharArray(8) { '.' } }
@@ -99,7 +102,7 @@ class ChessState {
 	}
 
 	/**
-	 * Attempts to infer and apply a move from two changed squares reported by pixel diff.
+	 * Attempts to infer and apply a pseudo-legal move from two changed squares reported by pixel diff.
 	 */
 	fun applyDeltaPair(sqA: String, sqB: String): String? {
 		val pA = getPiece(sqA)
@@ -114,7 +117,22 @@ class ChessState {
 			else -> return null
 		}
 
+		if (!isPseudoLegalMove(from, to)) return null
 		return if (applyMove(from, to)) "$from$to" else null
+	}
+
+	/**
+	 * Handles 3-square en passant capture deltas automatically.
+	 */
+	fun applyEnPassantDelta(changed: Set<String>): String? {
+		if (enPassant == "-" || enPassant !in changed) return null
+		val epRC = squareToRC(enPassant) ?: return null
+		val capRow = if (turn == 'w') epRC.first + 1 else epRC.first - 1
+		val capSq = rcToSquare(capRow, epRC.second)
+		if (capSq !in changed) return null
+		val from = changed.firstOrNull { it != enPassant && it != capSq } ?: return null
+		if (!isPseudoLegalMove(from, enPassant)) return null
+		return if (applyMove(from, enPassant)) "$from$enPassant" else null
 	}
 
 	/**
@@ -122,12 +140,79 @@ class ChessState {
 	 */
 	fun applyCastlingDelta(changed: Set<String>): String? {
 		return when {
-			turn == 'w' && changed.containsAll(listOf("e1", "g1", "h1", "f1")) -> if (applyMove("e1", "g1")) "e1g1" else null
-			turn == 'w' && changed.containsAll(listOf("e1", "c1", "a1", "d1")) -> if (applyMove("e1", "c1")) "e1c1" else null
-			turn == 'b' && changed.containsAll(listOf("e8", "g8", "h8", "f8")) -> if (applyMove("e8", "g8")) "e8g8" else null
-			turn == 'b' && changed.containsAll(listOf("e8", "c8", "a8", "d8")) -> if (applyMove("e8", "c8")) "e8c8" else null
+			turn == 'w' && changed.containsAll(listOf("e1", "g1", "h1", "f1")) && isPseudoLegalMove("e1", "g1") ->
+				if (applyMove("e1", "g1")) "e1g1" else null
+			turn == 'w' && changed.containsAll(listOf("e1", "c1", "a1", "d1")) && isPseudoLegalMove("e1", "c1") ->
+				if (applyMove("e1", "c1")) "e1c1" else null
+			turn == 'b' && changed.containsAll(listOf("e8", "g8", "h8", "f8")) && isPseudoLegalMove("e8", "g8") ->
+				if (applyMove("e8", "g8")) "e8g8" else null
+			turn == 'b' && changed.containsAll(listOf("e8", "c8", "a8", "d8")) && isPseudoLegalMove("e8", "c8") ->
+				if (applyMove("e8", "c8")) "e8c8" else null
 			else -> null
 		}
+	}
+
+	private fun isPseudoLegalMove(from: String, to: String): Boolean {
+		val f = squareToRC(from) ?: return false
+		val t = squareToRC(to) ?: return false
+		val fr = f.first
+		val fc = f.second
+		val tr = t.first
+		val tc = t.second
+		if (fr == tr && fc == tc) return false
+
+		val moving = board[fr][fc]
+		if (!isTurnPiece(moving)) return false
+		val target = board[tr][tc]
+		if (isTurnPiece(target)) return false
+
+		val dr = tr - fr
+		val dc = tc - fc
+		val adr = abs(dr)
+		val adc = abs(dc)
+
+		return when (moving.lowercaseChar()) {
+			'p' -> {
+				val dir = if (moving == 'P') -1 else 1
+				val startRow = if (moving == 'P') 6 else 1
+				when {
+					dc == 0 && dr == dir && target == '.' -> true
+					dc == 0 && fr == startRow && dr == 2 * dir && target == '.' && board[fr + dir][fc] == '.' -> true
+					adc == 1 && dr == dir && (target != '.' || to == enPassant) -> true
+					else -> false
+				}
+			}
+			'n' -> (adr == 2 && adc == 1) || (adr == 1 && adc == 2)
+			'b' -> adr == adc && isPathClear(fr, fc, tr, tc)
+			'r' -> (dr == 0 || dc == 0) && isPathClear(fr, fc, tr, tc)
+			'q' -> (adr == adc || dr == 0 || dc == 0) && isPathClear(fr, fc, tr, tc)
+			'k' -> when {
+				adr <= 1 && adc <= 1 -> true
+				moving == 'K' && from == "e1" && to == "g1" && 'K' in castling &&
+					board[7][5] == '.' && board[7][6] == '.' && board[7][7] == 'R' -> true
+				moving == 'K' && from == "e1" && to == "c1" && 'Q' in castling &&
+					board[7][1] == '.' && board[7][2] == '.' && board[7][3] == '.' && board[7][0] == 'R' -> true
+				moving == 'k' && from == "e8" && to == "g8" && 'k' in castling &&
+					board[0][5] == '.' && board[0][6] == '.' && board[0][7] == 'r' -> true
+				moving == 'k' && from == "e8" && to == "c8" && 'q' in castling &&
+					board[0][1] == '.' && board[0][2] == '.' && board[0][3] == '.' && board[0][0] == 'r' -> true
+				else -> false
+			}
+			else -> false
+		}
+	}
+
+	private fun isPathClear(fr: Int, fc: Int, tr: Int, tc: Int): Boolean {
+		val stepR = (tr - fr).compareTo(0)
+		val stepC = (tc - fc).compareTo(0)
+		var r = fr + stepR
+		var c = fc + stepC
+		while (r != tr || c != tc) {
+			if (board[r][c] != '.') return false
+			r += stepR
+			c += stepC
+		}
+		return true
 	}
 
 	fun applyMove(from: String, to: String, promotion: Char = 'q'): Boolean {

@@ -454,9 +454,8 @@ export const loadPopup = () => {
 				}
 
 				const bestEval = parse(info.evaluation)
-				for (let i = 0; i < info.lines.length; i++) {
-					if (i >= parseInt(currentMultiline.innerText)) break
-
+				const maxLines = Math.min(info.lines.length, parseInt(currentMultiline.innerText))
+				for (let i = maxLines - 1; i >= 0; i--) {
 					const line = info.lines?.[i]
 					const move = line?.moves?.[0]
 					if (!move) continue
@@ -465,8 +464,8 @@ export const loadPopup = () => {
 					const to = move.slice(2, 4)
 
 					const evaluation = parse(line.evaluation)
-					if (evaluation === bestEval) {
-						createArrow(from, to, 1)
+					if (i === 0 || evaluation === bestEval) {
+						createArrow(from, to, 1, i === 0)
 						continue
 					}
 

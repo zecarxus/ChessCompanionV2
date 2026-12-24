@@ -20,6 +20,14 @@ class ArrowOverlayView(context: Context) : View(context) {
 	private var hidden: Boolean = false
 	private var showGridGuide: Boolean = false
 
+	// Reusable drawing state to avoid allocations inside onDraw()
+	private val windowOrigin = IntArray(2)
+	private val drawnRect = RectF()
+	private val tmpRect = RectF()
+	private val startPoint = PointF()
+	private val endPoint = PointF()
+	private val headPath = Path()
+
 	private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
 		style = Paint.Style.STROKE
 		strokeCap = Paint.Cap.ROUND
@@ -38,7 +46,32 @@ class ArrowOverlayView(context: Context) : View(context) {
 	private val guidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
 		style = Paint.Style.STROKE
 		strokeWidth = 3f
-		color = Color.argb(110, 16, 185, 129)
+		color = Color.argb(115, 16, 185, 129)
+	}
+
+	private val fromBoxFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+		style = Paint.Style.FILL
+		color = Color.argb(68, 239, 68, 68)
+	}
+
+	private val fromBoxStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+		style = Paint.Style.STROKE
+		color = Color.rgb(239, 68, 68)
+	}
+
+	private val toBoxFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+		style = Paint.Style.FILL
+		color = Color.argb(68, 16, 185, 129)
+	}
+
+	private val toBoxStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+		style = Paint.Style.STROKE
+		color = Color.rgb(16, 185, 129)
+	}
+
+	private val boxHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+		style = Paint.Style.STROKE
+		color = Color.argb(140, 0, 0, 0)
 	}
 
 	fun update(
@@ -49,7 +82,7 @@ class ArrowOverlayView(context: Context) : View(context) {
 		isHidden: Boolean,
 		showGuide: Boolean = false,
 	) {
-		boardBounds = bounds
+		boardBounds = bounds?.let { RectF(it) }
 		lines = evalLines
 		multiLines = maxArrows
 		sideColor = perspective
@@ -58,20 +91,49 @@ class ArrowOverlayView(context: Context) : View(context) {
 		postInvalidate()
 	}
 
-	private fun squareCenter(uciSquare: String, bounds: RectF): PointF? {
-		if (uciSquare.length < 2) return null
+	private fun fillSquareRect(uciSquare: String, bounds: RectF, out: RectF): Boolean {
+		if (uciSquare.length < 2) return false
 		val file = uciSquare[0] - 'a'
-		val rank = uciSquare[1].digitToIntOrNull() ?: return null
-		if (file !in 0..7 || rank !in 1..8) return null
+		val rank = uciSquare[1].digitToIntOrNull() ?: return false
+		if (file !in 0..7 || rank !in 1..8) return false
 
 		val cellW = bounds.width() / 8f
 		val cellH = bounds.height() / 8f
 		val col = if (sideColor == SideColor.WHITE) file else 7 - file
 		val row = if (sideColor == SideColor.WHITE) 8 - rank else rank - 1
-		return PointF(
-			bounds.left + (col + 0.5f) * cellW,
-			bounds.top + (row + 0.5f) * cellH,
+		val left = bounds.left + col * cellW
+		val top = bounds.top + row * cellH
+		out.set(left, top, left + cellW, top + cellH)
+		return true
+	}
+
+	private fun fillSquareCenter(uciSquare: String, bounds: RectF, out: PointF): Boolean {
+		if (!fillSquareRect(uciSquare, bounds, tmpRect)) return false
+		out.set(tmpRect.centerX(), tmpRect.centerY())
+		return true
+	}
+
+	private fun drawSquareBox(
+		canvas: Canvas,
+		rect: RectF,
+		cellSize: Float,
+		fillPaint: Paint,
+		strokePaint: Paint,
+	) {
+		val inset = cellSize * 0.055f
+		val radius = cellSize * 0.1f
+		val strokeW = cellSize * 0.088f
+		drawnRect.set(
+			rect.left + inset,
+			rect.top + inset,
+			rect.right - inset,
+			rect.bottom - inset,
 		)
+		canvas.drawRoundRect(drawnRect, radius, radius, fillPaint)
+		boxHaloPaint.strokeWidth = strokeW + 3.5f
+		canvas.drawRoundRect(drawnRect, radius, radius, boxHaloPaint)
+		strokePaint.strokeWidth = strokeW
+		canvas.drawRoundRect(drawnRect, radius, radius, strokePaint)
 	}
 
 	override fun onDraw(canvas: Canvas) {
@@ -79,57 +141,79 @@ class ArrowOverlayView(context: Context) : View(context) {
 		val bounds = boardBounds ?: return
 		if (hidden) return
 
-		if (showGridGuide) {
-			canvas.drawRect(bounds, guidePaint)
-		}
+		// Align physical screen coordinates (MediaProjection/Calibration) with this overlay window.
+		getLocationOnScreen(windowOrigin)
+		canvas.save()
+		canvas.translate(-windowOrigin[0].toFloat(), -windowOrigin[1].toFloat())
 
-		if (lines.isEmpty()) return
-		val best = lines.first()
-		val cellSize = bounds.width() / 8f
-		val toDraw = lines.take(multiLines).reversed()
-
-		for ((revIdx, line) in toDraw.withIndex()) {
-			val uci = line.moves.firstOrNull() ?: continue
-			if (uci.length < 4) continue
-			val start = squareCenter(uci.substring(0, 2), bounds) ?: continue
-			val end = squareCenter(uci.substring(2, 4), bounds) ?: continue
-
-			val isBest = revIdx == toDraw.lastIndex
-			val opacity = LichessClient.arrowOpacity(best, line, sideColor)
-			val alpha = (opacity * 255).toInt().coerceIn(20, 255)
-
-			val angle = atan2((end.y - start.y).toDouble(), (end.x - start.x).toDouble())
-			val headLen = cellSize * if (isBest) 0.38f else 0.32f
-			val headHalfW = cellSize * if (isBest) 0.22f else 0.18f
-			val tailTrim = cellSize * 0.18f
-
-			val sx = start.x + (cos(angle) * tailTrim).toFloat()
-			val sy = start.y + (sin(angle) * tailTrim).toFloat()
-			val bx = end.x - (cos(angle) * headLen).toFloat()
-			val by = end.y - (sin(angle) * headLen).toFloat()
-
-			val strokeW = cellSize * if (isBest) 0.16f else 0.12f
-			haloPaint.strokeWidth = strokeW + 6f
-			haloPaint.alpha = (alpha * 0.45f).toInt()
-			canvas.drawLine(sx, sy, bx, by, haloPaint)
-
-			val arrowColor = if (isBest) Color.rgb(16, 185, 129) else Color.rgb(17, 24, 39)
-			shaftPaint.color = arrowColor
-			shaftPaint.alpha = alpha
-			shaftPaint.strokeWidth = strokeW
-			canvas.drawLine(sx, sy, bx, by, shaftPaint)
-
-			val perpX = (-sin(angle) * headHalfW).toFloat()
-			val perpY = (cos(angle) * headHalfW).toFloat()
-			val headPath = Path().apply {
-				moveTo(end.x, end.y)
-				lineTo(bx + perpX, by + perpY)
-				lineTo(bx - perpX, by - perpY)
-				close()
+		try {
+			if (showGridGuide) {
+				canvas.drawRect(bounds, guidePaint)
 			}
-			headPaint.color = arrowColor
-			headPaint.alpha = alpha
-			canvas.drawPath(headPath, headPaint)
+
+			if (lines.isEmpty()) return
+			val best = lines.first()
+			val cellSize = bounds.width() / 8f
+
+			// Highlight the best move with a red source box and green destination box.
+			val bestUci = best.moves.firstOrNull()
+			if (bestUci != null && bestUci.length >= 4) {
+				if (fillSquareRect(bestUci.substring(0, 2), bounds, tmpRect)) {
+					drawSquareBox(canvas, tmpRect, cellSize, fromBoxFillPaint, fromBoxStrokePaint)
+				}
+				if (fillSquareRect(bestUci.substring(2, 4), bounds, tmpRect)) {
+					drawSquareBox(canvas, tmpRect, cellSize, toBoxFillPaint, toBoxStrokePaint)
+				}
+			}
+
+			val count = minOf(multiLines, lines.size)
+			for (i in count - 1 downTo 0) {
+				val line = lines[i]
+				val uci = line.moves.firstOrNull() ?: continue
+				if (uci.length < 4) continue
+				if (!fillSquareCenter(uci.substring(0, 2), bounds, startPoint)) continue
+				if (!fillSquareCenter(uci.substring(2, 4), bounds, endPoint)) continue
+
+				val isBest = i == 0
+				val opacity = LichessClient.arrowOpacity(best, line, sideColor)
+				val alpha = (opacity * 255).toInt().coerceIn(20, 255)
+
+				val angle = atan2((endPoint.y - startPoint.y).toDouble(), (endPoint.x - startPoint.x).toDouble())
+				val headLen = cellSize * if (isBest) 0.36f else 0.31f
+				val headHalfW = cellSize * if (isBest) 0.21f else 0.17f
+				val tailTrim = cellSize * 0.18f
+
+				val cosA = cos(angle).toFloat()
+				val sinA = sin(angle).toFloat()
+				val sx = startPoint.x + cosA * tailTrim
+				val sy = startPoint.y + sinA * tailTrim
+				val bx = endPoint.x - cosA * headLen
+				val by = endPoint.y - sinA * headLen
+
+				val strokeW = cellSize * if (isBest) 0.15f else 0.11f
+				haloPaint.strokeWidth = strokeW + 6f
+				haloPaint.alpha = (alpha * 0.45f).toInt()
+				canvas.drawLine(sx, sy, bx, by, haloPaint)
+
+				val arrowColor = if (isBest) Color.rgb(16, 185, 129) else Color.rgb(17, 24, 39)
+				shaftPaint.color = arrowColor
+				shaftPaint.alpha = alpha
+				shaftPaint.strokeWidth = strokeW
+				canvas.drawLine(sx, sy, bx, by, shaftPaint)
+
+				val perpX = -sinA * headHalfW
+				val perpY = cosA * headHalfW
+				headPath.reset()
+				headPath.moveTo(endPoint.x, endPoint.y)
+				headPath.lineTo(bx + perpX, by + perpY)
+				headPath.lineTo(bx - perpX, by - perpY)
+				headPath.close()
+				headPaint.color = arrowColor
+				headPaint.alpha = alpha
+				canvas.drawPath(headPath, headPaint)
+			}
+		} finally {
+			canvas.restore()
 		}
 	}
 }

@@ -118,6 +118,13 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
 		}>
 	}, [lines, multiLines, orientation, overlayHidden, turn])
 
+	const bestMoveSquares = useMemo(() => {
+		if (overlayHidden || lines.length === 0) return null
+		const uci = lines[0].moves[0]
+		if (!uci || uci.length < 4) return null
+		return { from: uci.slice(0, 2), to: uci.slice(2, 4) }
+	}, [lines, overlayHidden])
+
 	const handleSquarePress = (square: Square) => {
 		const piece = chess.get(square)
 
@@ -272,6 +279,20 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
 
 									{isTarget && isCapture && (
 										<span className="pointer-events-none absolute inset-[6%] z-[3] rounded-full border-[5px] border-black/24 sm:border-[6px]" />
+									)}
+
+									{bestMoveSquares?.from === square && (
+										<span
+											aria-hidden="true"
+											className="pointer-events-none absolute inset-[2px] z-[4] rounded-[5px] border-[3px] border-[#ef4444] bg-[#ef4444]/24 shadow-[0_0_0_1px_rgba(0,0,0,0.45)] sm:border-[4px]"
+										/>
+									)}
+
+									{bestMoveSquares?.to === square && (
+										<span
+											aria-hidden="true"
+											className="pointer-events-none absolute inset-[2px] z-[4] rounded-[5px] border-[3px] border-[#10b981] bg-[#10b981]/24 shadow-[0_0_0_1px_rgba(0,0,0,0.45)] sm:border-[4px]"
+										/>
 									)}
 								</button>
 							)

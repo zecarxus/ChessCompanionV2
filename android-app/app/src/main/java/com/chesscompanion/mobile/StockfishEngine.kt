@@ -16,9 +16,9 @@ import java.io.ByteArrayInputStream
 
 /**
  * Headless Stockfish 10 WASM/ASM engine runner for Android OverlayService.
- * Uses an offscreen WebView with same-origin asset interception for assets/engine/stockfish.*
- * so both Mode 1 (WebView) and Mode 2 (System Screen Overlay) run real local Stockfish
- * without requiring NDK cross-compilation or cloud connectivity.
+ * Reuses a persistent Web Worker across moves with proper UCI readyok handshaking,
+ * search-ID guards against stale lines, and throttled UI updates so analysis feels
+ * instant and stays smooth across rapid moves.
  */
 class StockfishEngine(
 	private val context: Context,
@@ -29,19 +29,27 @@ class StockfishEngine(
 	private var webView: WebView? = null
 	private var ready = false
 	private var pendingCommand: String? = null
+	@Volatile private var activeSearchId: Int = 0
 
 	private val engineHostHtml = """
 		<!doctype html>
 		<html><head><meta charset="utf-8"></head><body>
 		<script>
 			var worker = null;
+			var workerSource = "";
+			var workerMultiPv = -1;
+			var workerReady = false;
+			var pendingSearch = null;
+			var currentSearchId = 0;
+			var activeSearchId = 0;
 			var linesMap = {};
 			var currentFen = "";
 			var currentTurn = "w";
 			var currentMultiPv = 3;
 			var currentMaxDepth = -1;
-			var currentSource = "wasm";
 			var maxSeenDepth = 0;
+			var lastEmitMs = 0;
+			var lastEmitDepth = 0;
 
 			function formatEval(cp, mate) {
 				if (mate !== null) return "M" + mate;
@@ -75,41 +83,77 @@ class StockfishEngine(
 				return { multipv: multipv, depth: depth, cp: cp, mate: mate, pv: pv };
 			}
 
-			window.ccStop = function() {
-				if (worker) {
-					try { worker.postMessage("stop"); worker.terminate(); } catch (e) {}
-					worker = null;
-				}
-			};
+			function emitUpdate(force) {
+				var now = Date.now();
+				if (!force && now - lastEmitMs < 110 && maxSeenDepth <= lastEmitDepth) return;
+				var arr = Object.keys(linesMap)
+					.map(function(k) { return linesMap[k]; })
+					.sort(function(a, b) { return a.multipv - b.multipv; });
+				var top = arr[0];
+				if (!top) return;
+				lastEmitMs = now;
+				lastEmitDepth = maxSeenDepth;
+				window.StockfishBridge.onEvalUpdate(JSON.stringify({
+					searchId: activeSearchId,
+					fen: currentFen,
+					depth: maxSeenDepth,
+					evaluation: top.evaluation,
+					bestMove: top.moves[0] || "N/A",
+					source: workerSource,
+					lines: arr
+				}));
+			}
 
-			window.ccAnalyze = function(fen, turn, engineMode, multiPv, maxDepth) {
-				window.ccStop();
+			function launchPendingSearch() {
+				if (!worker || !pendingSearch) return;
+				var s = pendingSearch;
+				pendingSearch = null;
+				activeSearchId = s.searchId;
 				linesMap = {};
 				maxSeenDepth = 0;
-				currentFen = fen;
-				currentTurn = turn;
-				currentMultiPv = multiPv;
-				currentMaxDepth = maxDepth;
+				lastEmitMs = 0;
+				lastEmitDepth = 0;
+				currentFen = s.fen;
+				currentTurn = s.turn;
+				currentMultiPv = s.multiPv;
+				currentMaxDepth = s.maxDepth;
 
-				var useWasm = engineMode === "Single" && typeof WebAssembly === "object";
-				var path = useWasm ? "/__cc_engine__/stockfish.wasm.js" : "/__cc_engine__/stockfish.js";
-				currentSource = useWasm ? "wasm" : "asm";
+				if (workerMultiPv !== s.multiPv) {
+					worker.postMessage("setoption name MultiPV value " + s.multiPv);
+					workerMultiPv = s.multiPv;
+				}
+				worker.postMessage("position fen " + s.fen);
+				if (s.maxDepth > 0) {
+					worker.postMessage("go depth " + s.maxDepth);
+				} else {
+					worker.postMessage("go infinite");
+				}
+			}
+
+			function createWorker(desiredSource) {
+				if (worker) {
+					try { worker.terminate(); } catch (e) {}
+					worker = null;
+				}
+				workerReady = false;
+				workerMultiPv = -1;
+				var path = desiredSource === "wasm" ? "/__cc_engine__/stockfish.wasm.js" : "/__cc_engine__/stockfish.js";
+				workerSource = desiredSource;
 
 				try {
 					worker = new Worker(path);
 				} catch (err) {
-					try {
-						worker = new Worker("/__cc_engine__/stockfish.js");
-						currentSource = "asm";
-					} catch (err2) {
-						window.StockfishBridge.onEngineError("Failed to start local Stockfish worker.");
+					if (desiredSource === "wasm") {
+						createWorker("asm");
 						return;
 					}
+					window.StockfishBridge.onEngineError("Failed to start local Stockfish worker.");
+					return;
 				}
 
 				worker.onerror = function() {
-					if (currentSource === "wasm") {
-						window.ccAnalyze(fen, turn, "ASM", multiPv, maxDepth);
+					if (workerSource === "wasm") {
+						createWorker("asm");
 						return;
 					}
 					window.StockfishBridge.onEngineError("Stockfish worker error.");
@@ -117,6 +161,21 @@ class StockfishEngine(
 
 				worker.onmessage = function(ev) {
 					var raw = typeof ev.data === "string" ? ev.data : "";
+					if (raw === "uciok") {
+						worker.postMessage("isready");
+						return;
+					}
+					if (raw === "readyok") {
+						workerReady = true;
+						if (pendingSearch) launchPendingSearch();
+						return;
+					}
+					if (raw.startsWith("bestmove ")) {
+						if (activeSearchId === currentSearchId) emitUpdate(true);
+						return;
+					}
+					if (!workerReady || activeSearchId !== currentSearchId) return;
+
 					var parsed = parseInfo(raw);
 					if (!parsed || parsed.multipv > currentMultiPv) return;
 
@@ -133,21 +192,7 @@ class StockfishEngine(
 						evaluation: formatEval(wCp, wMate)
 					};
 
-					var arr = Object.keys(linesMap)
-						.map(function(k) { return linesMap[k]; })
-						.sort(function(a, b) { return a.multipv - b.multipv; });
-
-					var top = arr[0];
-					if (top) {
-						window.StockfishBridge.onEvalUpdate(JSON.stringify({
-							fen: currentFen,
-							depth: maxSeenDepth,
-							evaluation: top.evaluation,
-							bestMove: top.moves[0] || "N/A",
-							source: currentSource,
-							lines: arr
-						}));
-					}
+					emitUpdate(false);
 
 					if (currentMaxDepth > 0 && maxSeenDepth >= currentMaxDepth) {
 						try { worker.postMessage("stop"); } catch (e) {}
@@ -155,13 +200,49 @@ class StockfishEngine(
 				};
 
 				worker.postMessage("uci");
-				worker.postMessage("setoption name MultiPV value " + currentMultiPv);
-				worker.postMessage("isready");
-				worker.postMessage("position fen " + currentFen);
-				if (currentMaxDepth > 0) {
-					worker.postMessage("go depth " + currentMaxDepth);
-				} else {
-					worker.postMessage("go infinite");
+			}
+
+			window.ccStop = function() {
+				currentSearchId++;
+				activeSearchId = 0;
+				pendingSearch = null;
+				if (worker) {
+					try { worker.postMessage("stop"); } catch (e) {}
+				}
+			};
+
+			window.ccDestroy = function() {
+				window.ccStop();
+				if (worker) {
+					try { worker.terminate(); } catch (e) {}
+					worker = null;
+				}
+				workerReady = false;
+			};
+
+			window.ccAnalyze = function(searchId, fen, turn, engineMode, multiPv, maxDepth) {
+				currentSearchId = searchId;
+				pendingSearch = {
+					searchId: searchId,
+					fen: fen,
+					turn: turn,
+					multiPv: multiPv,
+					maxDepth: maxDepth
+				};
+
+				var desiredSource = (engineMode === "Single" && typeof WebAssembly === "object") ? "wasm" : "asm";
+				if (!worker || workerSource !== desiredSource) {
+					createWorker(desiredSource);
+					return;
+				}
+
+				// Reuse existing worker cleanly: stop current search and sync on readyok.
+				try {
+					activeSearchId = 0;
+					worker.postMessage("stop");
+					worker.postMessage("isready");
+				} catch (e) {
+					createWorker(desiredSource);
 				}
 			};
 
@@ -215,8 +296,9 @@ class StockfishEngine(
 		multiLines: Int,
 		maxDepth: Int,
 	) {
+		val searchId = ++activeSearchId
 		val turn = fen.split(" ").getOrNull(1) ?: "w"
-		val js = "window.ccAnalyze(${JSONObject.quote(fen)}, ${JSONObject.quote(turn)}, ${JSONObject.quote(engineMode.label)}, $multiLines, $maxDepth);"
+		val js = "window.ccAnalyze($searchId, ${JSONObject.quote(fen)}, ${JSONObject.quote(turn)}, ${JSONObject.quote(engineMode.label)}, $multiLines, $maxDepth);"
 		mainHandler.post {
 			ensureWebView()
 			if (ready) {
@@ -228,6 +310,7 @@ class StockfishEngine(
 	}
 
 	fun stop() {
+		activeSearchId++
 		mainHandler.post {
 			pendingCommand = null
 			webView?.evaluateJavascript("if (window.ccStop) window.ccStop();", null)
@@ -235,10 +318,11 @@ class StockfishEngine(
 	}
 
 	fun destroy() {
+		activeSearchId++
 		mainHandler.post {
 			pendingCommand = null
 			ready = false
-			webView?.evaluateJavascript("if (window.ccStop) window.ccStop();", null)
+			webView?.evaluateJavascript("if (window.ccDestroy) window.ccDestroy();", null)
 			webView?.destroy()
 			webView = null
 		}
@@ -260,6 +344,8 @@ class StockfishEngine(
 		fun onEvalUpdate(jsonStr: String) {
 			try {
 				val obj = JSONObject(jsonStr)
+				val sid = obj.optInt("searchId", -1)
+				if (sid != activeSearchId) return
 				val linesArr = obj.optJSONArray("lines") ?: JSONArray()
 				val lines = mutableListOf<EvalLine>()
 				for (i in 0 until linesArr.length()) {
@@ -287,7 +373,9 @@ class StockfishEngine(
 					source = obj.optString("source", "wasm"),
 					lines = lines,
 				)
-				mainHandler.post { onUpdate(result) }
+				mainHandler.post {
+					if (sid == activeSearchId) onUpdate(result)
+				}
 			} catch (_: Exception) {
 				// Ignore malformed transient line
 			}
