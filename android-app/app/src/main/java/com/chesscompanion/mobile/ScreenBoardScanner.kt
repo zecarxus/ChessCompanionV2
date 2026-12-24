@@ -26,7 +26,7 @@ class ScreenBoardScanner(
 	@Volatile private var screenWidth: Int,
 	@Volatile private var screenHeight: Int,
 	@Volatile private var densityDpi: Int,
-	private val onOccupancyFrame: (occupied: BooleanArray, isWhitePiece: BooleanArray) -> Unit,
+	private val onOccupancyFrame: (occupied: BooleanArray, isWhitePiece: BooleanArray, ignoreMask: BooleanArray) -> Unit,
 	private val onBoardDetected: (RectF) -> Unit,
 	private val onBoundsChanged: (RectF) -> Unit = {},
 	private val onBoardLost: () -> Unit = {},
@@ -43,20 +43,24 @@ class ScreenBoardScanner(
 	@Volatile private var manualBounds: RectF? = null
 	@Volatile private var sideColor: SideColor = SideColor.WHITE
 	@Volatile private var lastSentSignature: String = ""
+	@Volatile private var bubbleScreenRect: RectF? = null
+	@Volatile private var panelScreenRect: RectF? = null
+	@Volatile private var ignoreNextUntilMs: Long = 0L
 
 	private var activeBoundsCache: RectF? = null
 	private var boardVisible: Boolean = false
 	private var missingFrames: Int = 0
 	private val occBuffer = BooleanArray(64)
 	private val whiteBuffer = BooleanArray(64)
+	private val ignoreBuffer = BooleanArray(64)
 	private val sigBuilder = StringBuilder(130)
 
 	private val scanRunnable = object : Runnable {
 		override fun run() {
 			if (!scanning || released) return
 			processLatestFrame()
-			// Snappy 90ms polling when board is visible (< 1.5ms CPU per frame), light 650ms when searching.
-			val nextDelay = if (boardVisible) 90L else 650L
+			// Snappy 75ms polling when board is visible (< 1.5ms CPU per frame), light 650ms when searching.
+			val nextDelay = if (boardVisible) 75L else 650L
 			workerHandler?.postDelayed(this, nextDelay)
 		}
 	}
@@ -81,6 +85,19 @@ class ScreenBoardScanner(
 
 	fun forceEmitNextFrame() {
 		lastSentSignature = ""
+	}
+
+	/**
+	 * Tells the scanner where our own floating bubble / control panel sit on screen so it
+	 * never reads our own UI as chess pieces or board edges.
+	 */
+	fun setOverlayExclusionRects(bubbleRect: RectF?, panelRect: RectF?, settleDelayMs: Long = 0L) {
+		bubbleScreenRect = bubbleRect?.let { RectF(it) }
+		panelScreenRect = panelRect?.let { RectF(it) }
+		if (settleDelayMs > 0L) {
+			ignoreNextUntilMs = android.os.SystemClock.uptimeMillis() + settleDelayMs
+			lastSentSignature = ""
+		}
 	}
 
 	fun attachAndStart(projection: MediaProjection) {
@@ -190,9 +207,20 @@ class ScreenBoardScanner(
 		} ?: return
 
 		try {
+			val now = android.os.SystemClock.uptimeMillis()
+			if (now < ignoreNextUntilMs) return
+
 			val w = image.width
 			val h = image.height
 			if (w <= 0 || h <= 0) return
+
+			// If our own control panel is currently open and overlaps the cached board,
+			// freeze board tracking & occupancy updates completely so tapping the menu never desyncs.
+			val pRect = panelScreenRect
+			val cached = activeBoundsCache
+			if (pRect != null && cached != null && RectF.intersects(pRect, cached)) {
+				return
+			}
 
 			val plane = image.planes[0]
 			val buffer = plane.buffer
@@ -216,6 +244,8 @@ class ScreenBoardScanner(
 					null
 				}
 			} else {
+				// If control panel is open while searching, wait until it closes before auto-detecting.
+				if (pRect != null) return
 				detectBoardBounds(buffer, rowStride, pixelStride, w, h)?.let { d ->
 					RectF(d.left * scaleX, d.top * scaleY, d.right * scaleX, d.bottom * scaleY)
 				}
@@ -232,6 +262,11 @@ class ScreenBoardScanner(
 						mainHandler.post { onBoardLost() }
 					}
 				}
+				return
+			}
+
+			// Re-check overlap against freshly detected bounds.
+			if (pRect != null && RectF.intersects(pRect, activeBounds)) {
 				return
 			}
 
@@ -257,12 +292,16 @@ class ScreenBoardScanner(
 				activeBounds.right / scaleX,
 				activeBounds.bottom / scaleY,
 			)
-			sampleBoardOccupancy(buffer, rowStride, pixelStride, w, h, imgBounds, occBuffer, whiteBuffer)
+			val imgBubble = bubbleScreenRect?.let {
+				RectF(it.left / scaleX, it.top / scaleY, it.right / scaleX, it.bottom / scaleY)
+			}
+			sampleBoardOccupancy(buffer, rowStride, pixelStride, w, h, imgBounds, imgBubble, occBuffer, whiteBuffer, ignoreBuffer)
 
 			sigBuilder.setLength(0)
 			for (i in 0 until 64) {
 				sigBuilder.append(
 					when {
+						ignoreBuffer[i] -> '?'
 						!occBuffer[i] -> '.'
 						whiteBuffer[i] -> 'W'
 						else -> 'B'
@@ -274,7 +313,8 @@ class ScreenBoardScanner(
 				lastSentSignature = sig
 				val occCopy = occBuffer.copyOf()
 				val whiteCopy = whiteBuffer.copyOf()
-				mainHandler.post { onOccupancyFrame(occCopy, whiteCopy) }
+				val ignoreCopy = ignoreBuffer.copyOf()
+				mainHandler.post { onOccupancyFrame(occCopy, whiteCopy, ignoreCopy) }
 			}
 		} catch (_: Exception) {
 			// Skip transient frame acquisition errors
@@ -339,19 +379,37 @@ class ScreenBoardScanner(
 		w: Int,
 		h: Int,
 		bounds: RectF,
+		bubbleRect: RectF?,
 		outOcc: BooleanArray,
 		outWhite: BooleanArray,
+		outIgnore: BooleanArray,
 	) {
 		val cellW = bounds.width() / 8f
 		val cellH = bounds.height() / 8f
 		val whitePerspective = sideColor == SideColor.WHITE
 		val limit = buf.limit()
 		val gridN = 9
+		val sqRect = RectF()
 
 		for (visRow in 0 until 8) {
 			val sqTop = bounds.top + visRow * cellH
 			for (visCol in 0 until 8) {
 				val sqLeft = bounds.left + visCol * cellW
+				val fenRow = if (whitePerspective) visRow else 7 - visRow
+				val fenCol = if (whitePerspective) visCol else 7 - visCol
+				val fenIdx = fenRow * 8 + fenCol
+
+				// Skip any square overlapped by the floating CC bubble so dragging CC over the board never corrupts tracking.
+				if (bubbleRect != null) {
+					sqRect.set(sqLeft, sqTop, sqLeft + cellW, sqTop + cellH)
+					if (RectF.intersects(sqRect, bubbleRect)) {
+						outIgnore[fenIdx] = true
+						outOcc[fenIdx] = false
+						outWhite[fenIdx] = false
+						continue
+					}
+				}
+				outIgnore[fenIdx] = false
 
 				// 1. Median background RGB from 7 inner-perimeter samples.
 				var bgCount = 0
@@ -452,9 +510,6 @@ class ScreenBoardScanner(
 				val pMedian = if (occupied) medianDouble(pieceLumas, pieceCount) else 0.0
 				val isWhitePiece = occupied && (whiteRatio >= 0.10 || pMedian >= 122.0)
 
-				val fenRow = if (whitePerspective) visRow else 7 - visRow
-				val fenCol = if (whitePerspective) visCol else 7 - visCol
-				val fenIdx = fenRow * 8 + fenCol
 				outOcc[fenIdx] = occupied
 				outWhite[fenIdx] = isWhitePiece
 			}

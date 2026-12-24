@@ -106,20 +106,25 @@ class ChessState {
 	/**
 	 * Matches a live 64-square occupancy snapshot (in FEN order: index 0 = a8, 63 = h1)
 	 * against the current position, 1-ply legal moves, and 2-ply legal sequences.
-	 * Also auto-resets if a fresh starting position (64/64 exact) appears mid-game.
+	 * Skips any square marked true in ignoreMask (e.g. under our floating CC bubble).
+	 * Also auto-resets if a fresh starting position appears mid-game (rematch/new game).
 	 * Returns the list of applied UCI moves (empty if already synced or no clean match).
 	 */
-	fun syncFromOccupancy(occ: BooleanArray, isWhite: BooleanArray): List<String> {
+	fun syncFromOccupancy(
+		occ: BooleanArray,
+		isWhite: BooleanArray,
+		ignoreMask: BooleanArray = EMPTY_IGNORE,
+	): List<String> {
 		if (occ.size != 64 || isWhite.size != 64) return emptyList()
 
-		// Auto-detect rematch / new game if all 64 squares match START_FEN cleanly.
-		if (history.size >= 4 && matchesStartPosition(occ, isWhite)) {
+		// Auto-detect rematch / new game if visible squares match START_FEN cleanly.
+		if (history.isNotEmpty() && matchesStartPosition(occ, isWhite, ignoreMask)) {
 			reset()
 			return listOf("RESET")
 		}
 
-		val baseScore = occupancyScore(occ, isWhite)
-		val baseOccMismatch = countOccMismatch(occ)
+		val baseScore = occupancyScore(occ, isWhite, ignoreMask)
+		val baseOccMismatch = countOccMismatch(occ, ignoreMask)
 		if (baseOccMismatch == 0 && baseScore == 0) return emptyList()
 
 		// 1. Search all 1-ply pseudo-legal moves
@@ -133,8 +138,8 @@ class ChessState {
 
 		for (m in moves1) {
 			if (!applyMove(m.first, m.second)) continue
-			val s = occupancyScore(occ, isWhite)
-			val o = countOccMismatch(occ)
+			val s = occupancyScore(occ, isWhite, ignoreMask)
+			val o = countOccMismatch(occ, ignoreMask)
 			restoreTemp(savedFen, savedHistorySize)
 			if (o < bestOcc1 || (o == bestOcc1 && s < bestScore1)) {
 				bestOcc1 = o
@@ -144,12 +149,12 @@ class ChessState {
 		}
 
 		// Accept exact 1-ply move immediately (0 occupancy mismatch).
-		if (bestMove1 != null && bestOcc1 == 0) {
+		if (bestMove1 != null && bestOcc1 == 0 && bestScore1 < baseScore) {
 			applyMove(bestMove1.first, bestMove1.second)
 			return listOf("${bestMove1.first}${bestMove1.second}")
 		}
-		// Accept near-exact 1-ply move if it clearly improves over base (tolerates 1 occluded square, avoids mid-drag).
-		if (bestMove1 != null && bestOcc1 == 1 && bestScore1 + 2 <= baseScore) {
+		// Accept 1-ply with at most 1 occluded square only if it strictly improves by >= 3 (avoids mid-drag & panel noise).
+		if (bestMove1 != null && bestOcc1 == 1 && bestScore1 + 3 <= baseScore) {
 			applyMove(bestMove1.first, bestMove1.second)
 			return listOf("${bestMove1.first}${bestMove1.second}")
 		}
@@ -159,6 +164,7 @@ class ChessState {
 		if (baseOccMismatch in 2..10) {
 			val mismatchedSquares = HashSet<String>()
 			for (i in 0 until 64) {
+				if (i < ignoreMask.size && ignoreMask[i]) continue
 				val r = i / 8
 				val c = i % 8
 				val expectedOcc = board[r][c] != '.'
@@ -181,8 +187,8 @@ class ChessState {
 				for (m2 in moves2) {
 					if (m2.first !in mismatchedSquares && m2.second !in mismatchedSquares) continue
 					if (!applyMove(m2.first, m2.second)) continue
-					val s = occupancyScore(occ, isWhite)
-					val o = countOccMismatch(occ)
+					val s = occupancyScore(occ, isWhite, ignoreMask)
+					val o = countOccMismatch(occ, ignoreMask)
 					restoreTemp(fenAfter1, histAfter1)
 					if (o < bestPairOcc || (o == bestPairOcc && s < bestPairScore)) {
 						bestPairOcc = o
@@ -193,7 +199,7 @@ class ChessState {
 				restoreTemp(savedFen, savedHistorySize)
 			}
 
-			if (bestPair != null && (bestPairOcc == 0 || (bestPairOcc == 1 && bestPairScore + 2 <= baseScore))) {
+			if (bestPair != null && (bestPairOcc == 0 || (bestPairOcc == 1 && bestPairScore + 3 <= baseScore))) {
 				val (m1, m2) = bestPair
 				applyMove(m1.first, m1.second)
 				applyMove(m2.first, m2.second)
@@ -201,23 +207,65 @@ class ChessState {
 			}
 		}
 
-		// Fallback: accept best 1-ply move if it sharply improved occupancy even with minor occlusion.
-		if (bestMove1 != null && bestOcc1 + 2 <= baseOccMismatch && bestScore1 + 3 <= baseScore) {
-			applyMove(bestMove1.first, bestMove1.second)
-			return listOf("${bestMove1.first}${bestMove1.second}")
-		}
-
+		// Intentionally do NOT apply speculative fallback moves — corrupted state causes permanent desync.
 		return emptyList()
 	}
 
-	private fun matchesStartPosition(occ: BooleanArray, isWhite: BooleanArray): Boolean {
+	/**
+	 * Live safety check before drawing an engine suggestion over the screen:
+	 * ensures the source square really holds a piece of our color, and that straight pawn pushes
+	 * or sliding pieces aren't blocked by real pieces visible on screen.
+	 */
+	fun isMoveConsistentWithScreen(
+		uci: String,
+		sideColor: SideColor,
+		occ: BooleanArray,
+		isWhite: BooleanArray,
+		ignoreMask: BooleanArray,
+	): Boolean {
+		if (uci.length < 4 || occ.size != 64 || isWhite.size != 64) return true
+		val f = squareToRC(uci.substring(0, 2)) ?: return true
+		val t = squareToRC(uci.substring(2, 4)) ?: return true
+		val fIdx = f.first * 8 + f.second
+		val tIdx = t.first * 8 + t.second
+		val expectWhite = sideColor == SideColor.WHITE
+
+		if (fIdx < ignoreMask.size && !ignoreMask[fIdx]) {
+			if (!occ[fIdx] || isWhite[fIdx] != expectWhite) return false
+		}
+
+		val moving = board[f.first][f.second]
+		if (moving == 'P' || moving == 'p') {
+			val isStraightPush = f.second == t.second
+			if (isStraightPush && tIdx < ignoreMask.size && !ignoreMask[tIdx] && occ[tIdx]) {
+				return false
+			}
+			if (isStraightPush && abs(t.first - f.first) == 2) {
+				val midR = (f.first + t.first) / 2
+				val midIdx = midR * 8 + f.second
+				if (midIdx < ignoreMask.size && !ignoreMask[midIdx] && occ[midIdx]) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
+	private fun matchesStartPosition(
+		occ: BooleanArray,
+		isWhite: BooleanArray,
+		ignoreMask: BooleanArray,
+	): Boolean {
+		var checked = 0
 		for (i in 0 until 64) {
+			if (i < ignoreMask.size && ignoreMask[i]) continue
+			checked++
 			val r = i / 8
 			val expOcc = r in 0..1 || r in 6..7
 			if (occ[i] != expOcc) return false
 			if (expOcc && isWhite[i] != (r >= 6)) return false
 		}
-		return true
+		return checked >= 58
 	}
 
 	private fun restoreTemp(fen: String, histSize: Int) {
@@ -227,9 +275,10 @@ class ChessState {
 		}
 	}
 
-	fun countOccMismatch(occ: BooleanArray): Int {
+	fun countOccMismatch(occ: BooleanArray, ignoreMask: BooleanArray = EMPTY_IGNORE): Int {
 		var mismatches = 0
 		for (i in 0 until 64) {
+			if (i < ignoreMask.size && ignoreMask[i]) continue
 			val r = i / 8
 			val c = i % 8
 			val expectedOcc = board[r][c] != '.'
@@ -238,9 +287,14 @@ class ChessState {
 		return mismatches
 	}
 
-	private fun occupancyScore(occ: BooleanArray, isWhite: BooleanArray): Int {
+	private fun occupancyScore(
+		occ: BooleanArray,
+		isWhite: BooleanArray,
+		ignoreMask: BooleanArray,
+	): Int {
 		var score = 0
 		for (i in 0 until 64) {
+			if (i < ignoreMask.size && ignoreMask[i]) continue
 			val r = i / 8
 			val c = i % 8
 			val piece = board[r][c]
@@ -419,5 +473,6 @@ class ChessState {
 	companion object {
 		const val START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 		private val VALID_PIECES = setOf('p', 'n', 'b', 'r', 'q', 'k', 'P', 'N', 'B', 'R', 'Q', 'K')
+		private val EMPTY_IGNORE = BooleanArray(64)
 	}
 }

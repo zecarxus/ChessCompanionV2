@@ -80,6 +80,11 @@ class OverlayService : Service() {
 	private var lastEval: EvalResult? = null
 	private var lastDrawnBestMove: String? = null
 	private var analyzingFen: String? = null
+	private var lastScreenOcc: BooleanArray? = null
+	private var lastScreenWhite: BooleanArray? = null
+	private var lastScreenIgnore: BooleanArray? = null
+	private var isOutOfSync: Boolean = false
+	private var consecutiveMismatchFrames: Int = 0
 	private var isScanning: Boolean = false
 	private var isStopping: Boolean = false
 	private var evalJobToken: Int = 0
@@ -358,18 +363,26 @@ class OverlayService : Service() {
 		// Start visible so the user immediately sees the floating panel, Minimize, Calibrate & Start controls.
 		panelView?.visibility = View.VISIBLE
 		windowManager.addView(panelView, panelParams)
+		panelView?.post { pushOverlayExclusionRects() }
 
 		// 4. Instant background occupancy scanner wired to ChessState + auto-hide during opponent's turn
 		scanner = ScreenBoardScanner(
 			screenWidth = metrics.widthPixels,
 			screenHeight = metrics.heightPixels,
 			densityDpi = metrics.densityDpi,
-			onOccupancyFrame = { occ, isWhite ->
+			onOccupancyFrame = { occ, isWhite, ignoreMask ->
 				serviceScope.launch {
 					if (!isScanning) return@launch
-					val applied = chessState.syncFromOccupancy(occ, isWhite)
+					lastScreenOcc = occ
+					lastScreenWhite = isWhite
+					lastScreenIgnore = ignoreMask
+
+					val applied = chessState.syncFromOccupancy(occ, isWhite, ignoreMask)
 					val fen = chessState.toFen()
 					if (applied.isNotEmpty()) {
+						consecutiveMismatchFrames = 0
+						isOutOfSync = false
+						updateBubbleState(active = true, outOfSync = false)
 						fenInputView?.setText(fen)
 						if (applied.first() == "RESET") {
 							statusText?.text = "New game detected — reset."
@@ -378,13 +391,24 @@ class OverlayService : Service() {
 						}
 						evaluateIfMyTurn(fen)
 					} else {
-						val mismatch = chessState.countOccMismatch(occ)
-						if (mismatch >= 4) {
-							statusText?.text = "Board out of sync ($mismatch sq) — tap Reset or paste FEN"
-						} else if (analyzingFen != fen && chessState.getTurnColor() == settings.sideColor) {
-							evaluateIfMyTurn(fen)
-						} else if (chessState.getTurnColor() != settings.sideColor && analyzingFen != null) {
-							evaluateIfMyTurn(fen)
+						val mismatch = chessState.countOccMismatch(occ, ignoreMask)
+						if (mismatch >= 3) {
+							consecutiveMismatchFrames++
+							if (consecutiveMismatchFrames >= 4) {
+								isOutOfSync = true
+								updateBubbleState(active = true, outOfSync = true)
+								clearActiveEval()
+								statusText?.text = "Out of sync ($mismatch sq) — tap Reset or paste FEN"
+							}
+						} else {
+							consecutiveMismatchFrames = 0
+							isOutOfSync = false
+							updateBubbleState(active = true, outOfSync = false)
+							if (analyzingFen != fen && chessState.getTurnColor() == settings.sideColor) {
+								evaluateIfMyTurn(fen)
+							} else if (chessState.getTurnColor() != settings.sideColor && analyzingFen != null) {
+								evaluateIfMyTurn(fen)
+							}
 						}
 					}
 				}
@@ -394,10 +418,12 @@ class OverlayService : Service() {
 					settings.boardBounds = RectF(bounds)
 					savePrefs()
 					isScanning = true
+					isOutOfSync = false
 					analyzingFen = null
-					updateBubbleActive(true)
+					updateBubbleState(active = true, outOfSync = false)
 					updateStartButton(true)
 					statusText?.text = "Board found — syncing position..."
+					pushOverlayExclusionRects()
 					redrawArrows()
 				}
 			},
@@ -405,22 +431,25 @@ class OverlayService : Service() {
 				serviceScope.launch {
 					settings.boardBounds = RectF(bounds)
 					savePrefs()
+					pushOverlayExclusionRects()
 					redrawArrows()
 				}
 			},
 			onBoardLost = {
 				serviceScope.launch {
 					clearActiveEval()
+					isOutOfSync = false
 					isScanning = false
-					updateBubbleActive(false)
+					updateBubbleState(active = false, outOfSync = false)
 					updateStartButton(false)
 					statusText?.text = "Watching screen for a chessboard..."
 				}
 			},
 		).also {
 			it.setOrientation(settings.sideColor)
+			pushOverlayExclusionRects()
 			mediaProjection?.let { proj ->
-				updateBubbleActive(false)
+				updateBubbleState(active = false, outOfSync = false)
 				statusText?.text = "Watching screen for a chessboard..."
 				it.setBounds(if (settings.hasManualBounds) settings.boardBounds else null)
 				it.attachAndStart(proj)
@@ -428,9 +457,36 @@ class OverlayService : Service() {
 		}
 	}
 
-	private fun updateBubbleActive(active: Boolean) {
-		bubbleView?.background = circleBg(if (active) Color.rgb(16, 185, 129) else Color.rgb(46, 51, 58))
+	private fun getViewScreenRect(view: View?): RectF? {
+		if (view == null || view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) return null
+		val loc = IntArray(2)
+		view.getLocationOnScreen(loc)
+		return RectF(
+			loc[0].toFloat(),
+			loc[1].toFloat(),
+			(loc[0] + view.width).toFloat(),
+			(loc[1] + view.height).toFloat(),
+		)
+	}
+
+	private fun pushOverlayExclusionRects(settleDelayMs: Long = 0L) {
+		val bubbleRect = getViewScreenRect(bubbleView)
+		val panelRect = getViewScreenRect(panelView)
+		scanner?.setOverlayExclusionRects(bubbleRect, panelRect, settleDelayMs)
+	}
+
+	private fun updateBubbleState(active: Boolean, outOfSync: Boolean = false) {
+		val bgColor = when {
+			!active -> Color.rgb(46, 51, 58)
+			outOfSync -> Color.rgb(245, 158, 11) // Amber: tap CC -> Reset or paste FEN
+			else -> Color.rgb(16, 185, 129) // Emerald: active & synced
+		}
+		bubbleView?.background = circleBg(bgColor)
 		bubbleView?.setTextColor(if (active) Color.rgb(11, 13, 16) else Color.WHITE)
+	}
+
+	private fun updateBubbleActive(active: Boolean) {
+		updateBubbleState(active = active, outOfSync = active && isOutOfSync)
 	}
 
 	private fun updateStartButton(active: Boolean) {
@@ -651,7 +707,8 @@ class OverlayService : Service() {
 					scanner?.setOrientation(settings.sideColor)
 					scanner?.forceEmitNextFrame()
 					scanner?.resume()
-					statusText?.text = "Scanning & syncing board..."
+					statusText?.text = "Tap Hide / CC to scan the board..."
+					pushOverlayExclusionRects()
 					redrawArrows()
 				} else {
 					evaluateIfMyTurn(chessState.toFen())
@@ -675,6 +732,8 @@ class OverlayService : Service() {
 				smallButton("Calibrate") { openCalibration() },
 				smallButton("Undo") {
 					if (chessState.undo()) {
+						isOutOfSync = false
+						updateBubbleState(active = isScanning, outOfSync = false)
 						fenInput.setText(chessState.toFen())
 						statusText?.text = "Reverted last move."
 						scanner?.forceEmitNextFrame()
@@ -683,6 +742,11 @@ class OverlayService : Service() {
 				},
 				smallButton("Reset") {
 					chessState.reset()
+					isOutOfSync = false
+					lastScreenOcc = null
+					lastScreenWhite = null
+					lastScreenIgnore = null
+					updateBubbleState(active = isScanning, outOfSync = false)
 					fenInput.setText(chessState.toFen())
 					statusText?.text = "Reset to start position."
 					scanner?.forceEmitNextFrame()
@@ -725,6 +789,8 @@ class OverlayService : Service() {
 	private fun openCalibration() {
 		if (calibrationView != null) return
 		panelView?.visibility = View.GONE
+		// Pause scanning completely while the full-screen calibration frame is visible.
+		scanner?.setOverlayExclusionRects(null, RectF(0f, 0f, 99999f, 99999f))
 		val metrics = getScreenMetrics()
 		val fallbackSize = minOf(metrics.widthPixels, metrics.heightPixels).toFloat()
 		val initial = settings.boardBounds ?: RectF(
@@ -744,6 +810,7 @@ class OverlayService : Service() {
 				removeSafely(calibrationView)
 				calibrationView = null
 				panelView?.visibility = View.VISIBLE
+				panelView?.post { pushOverlayExclusionRects(settleDelayMs = 200L) }
 				redrawArrows()
 				statusText?.text = "Board grid calibrated (manual)."
 			},
@@ -755,6 +822,7 @@ class OverlayService : Service() {
 				removeSafely(calibrationView)
 				calibrationView = null
 				panelView?.visibility = View.VISIBLE
+				panelView?.post { pushOverlayExclusionRects(settleDelayMs = 200L) }
 				redrawArrows()
 				statusText?.text = "Auto board detection enabled."
 			},
@@ -762,6 +830,7 @@ class OverlayService : Service() {
 				removeSafely(calibrationView)
 				calibrationView = null
 				panelView?.visibility = View.VISIBLE
+				panelView?.post { pushOverlayExclusionRects(settleDelayMs = 200L) }
 			},
 		)
 		val params = WindowManager.LayoutParams(
@@ -855,10 +924,24 @@ class OverlayService : Service() {
 	}
 
 	private fun redrawArrows() {
-		lastDrawnBestMove = if (settings.arrowsHidden) null else lastEval?.lines?.firstOrNull()?.moves?.firstOrNull()
+		var linesToDraw = lastEval?.lines ?: emptyList()
+		val occ = lastScreenOcc
+		val white = lastScreenWhite
+		val ignore = lastScreenIgnore
+		val bestUci = linesToDraw.firstOrNull()?.moves?.firstOrNull()
+		if (bestUci != null && occ != null && white != null && ignore != null && !isOutOfSync) {
+			if (!chessState.isMoveConsistentWithScreen(bestUci, settings.sideColor, occ, white, ignore)) {
+				// Never draw impossible arrows (e.g. from an empty square or straight through a blocker).
+				linesToDraw = emptyList()
+				isOutOfSync = true
+				updateBubbleState(active = isScanning, outOfSync = true)
+				statusText?.text = "Out of sync — tap Reset or paste FEN"
+			}
+		}
+		lastDrawnBestMove = if (settings.arrowsHidden) null else linesToDraw.firstOrNull()?.moves?.firstOrNull()
 		arrowOverlay?.update(
 			bounds = settings.boardBounds,
-			evalLines = lastEval?.lines ?: emptyList(),
+			evalLines = linesToDraw,
 			maxArrows = settings.multiLines,
 			perspective = settings.sideColor,
 			isHidden = settings.arrowsHidden,
@@ -868,7 +951,16 @@ class OverlayService : Service() {
 
 	private fun togglePanel() {
 		val p = panelView ?: return
-		p.visibility = if (p.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+		val willShow = p.visibility != View.VISIBLE
+		p.visibility = if (willShow) View.VISIBLE else View.GONE
+		if (willShow) {
+			// Post so getLocationOnScreen/width/height reflect the visible panel immediately.
+			p.post { pushOverlayExclusionRects() }
+		} else {
+			// Wait 200ms after hiding panel so MediaProjection compositor stops showing it before scanning again.
+			pushOverlayExclusionRects(settleDelayMs = 200L)
+			scanner?.forceEmitNextFrame()
+		}
 	}
 
 	private fun label(text: String) = TextView(this).apply {
@@ -928,6 +1020,7 @@ class OverlayService : Service() {
 					targetView?.let {
 						try {
 							windowManager.updateViewLayout(it, params)
+							pushOverlayExclusionRects()
 						} catch (_: Exception) {
 							// Ignore if view was removed during teardown
 						}
