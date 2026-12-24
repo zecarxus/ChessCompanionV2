@@ -55,8 +55,8 @@ class ScreenBoardScanner(
 		override fun run() {
 			if (!scanning || released) return
 			processLatestFrame()
-			// Fast 120ms polling when board is visible (< 1.5ms CPU per frame), light 700ms when searching.
-			val nextDelay = if (boardVisible) 120L else 700L
+			// Snappy 90ms polling when board is visible (< 1.5ms CPU per frame), light 650ms when searching.
+			val nextDelay = if (boardVisible) 90L else 650L
 			workerHandler?.postDelayed(this, nextDelay)
 		}
 	}
@@ -134,7 +134,7 @@ class ScreenBoardScanner(
 		scanning = true
 		lastSentSignature = ""
 		workerHandler?.removeCallbacks(scanRunnable)
-		workerHandler?.postDelayed(scanRunnable, 200L)
+		workerHandler?.postDelayed(scanRunnable, 150L)
 	}
 
 	fun pause() {
@@ -225,7 +225,7 @@ class ScreenBoardScanner(
 				lastSentSignature = ""
 				if (boardVisible) {
 					missingFrames++
-					if (missingFrames >= 4) {
+					if (missingFrames >= 5) {
 						boardVisible = false
 						missingFrames = 0
 						activeBoundsCache = null
@@ -244,7 +244,7 @@ class ScreenBoardScanner(
 				lastSentSignature = ""
 				val report = RectF(activeBounds)
 				mainHandler.post { onBoardDetected(report) }
-			} else if (prevBounds == null || boundsDiffer(prevBounds, activeBounds, 10f)) {
+			} else if (prevBounds == null || boundsDiffer(prevBounds, activeBounds, 8f)) {
 				activeBoundsCache = RectF(activeBounds)
 				lastSentSignature = ""
 				val report = RectF(activeBounds)
@@ -285,14 +285,52 @@ class ScreenBoardScanner(
 
 	private fun isOverlayPixel(r: Int, g: Int, b: Int): Boolean {
 		// Emerald arrow/box (#10b981) or red source box (#ef4444)
-		val isEmerald = g > 145 && r < 85 && b > 90 && b < 175
-		val isRedBox = r > 205 && g < 110 && b < 110
+		val isEmerald = g > 140 && r < 95 && b > 85 && b < 185
+		val isRedBox = r > 195 && g < 120 && b < 120
 		return isEmerald || isRedBox
 	}
+
+	private fun medianInt(values: IntArray, count: Int): Int {
+		if (count <= 0) return 128
+		// Insertion sort on tiny arrays (<= 8 items) to stay allocation-free.
+		for (i in 1 until count) {
+			val key = values[i]
+			var j = i - 1
+			while (j >= 0 && values[j] > key) {
+				values[j + 1] = values[j]
+				j--
+			}
+			values[j + 1] = key
+		}
+		return values[count / 2]
+	}
+
+	private fun medianDouble(values: DoubleArray, count: Int): Double {
+		if (count <= 0) return 0.0
+		values.sort(0, count)
+		return values[count / 2]
+	}
+
+	// Reusable scratch arrays for allocation-free 9x9 per-square sampling.
+	private val edgeR = IntArray(8)
+	private val edgeG = IntArray(8)
+	private val edgeB = IntArray(8)
+	private val gridLuma = FloatArray(81)
+	private val gridValid = BooleanArray(81)
+	private val pieceLumas = DoubleArray(81)
+
+	private val bgEdgeFracsX = floatArrayOf(0.14f, 0.86f, 0.14f, 0.86f, 0.50f, 0.12f, 0.88f)
+	private val bgEdgeFracsY = floatArrayOf(0.14f, 0.14f, 0.86f, 0.86f, 0.12f, 0.50f, 0.50f)
 
 	/**
 	 * Outputs occupancy & piece color in FEN square order (index 0 = a8, 63 = h1),
 	 * independent of White/Black board orientation.
+	 *
+	 * Uses:
+	 * - Median of 7 inner-perimeter pixels for background RGB (immune to opening-book badges & coord labels)
+	 * - 9x9 inner-grid contour edge ratio + neutral dark/white core ratios (immune to yellow highlights,
+	 *   red/green overlay box fills, emerald arrow white halo, and faded alternative arrows)
+	 * - Median piece luma + white-core ratio (never single max pixel — immune to glossy black pieces)
 	 */
 	private fun sampleBoardOccupancy(
 		buf: ByteBuffer,
@@ -308,78 +346,111 @@ class ScreenBoardScanner(
 		val cellH = bounds.height() / 8f
 		val whitePerspective = sideColor == SideColor.WHITE
 		val limit = buf.limit()
+		val gridN = 9
 
 		for (visRow in 0 until 8) {
 			val sqTop = bounds.top + visRow * cellH
 			for (visCol in 0 until 8) {
 				val sqLeft = bounds.left + visCol * cellW
 
-				// Estimate square's true background RGB from 4 inner corners (avoids outer box border & piece center).
-				var bgR = 0
-				var bgG = 0
-				var bgB = 0
+				// 1. Median background RGB from 7 inner-perimeter samples.
 				var bgCount = 0
-				val cornerFracs = floatArrayOf(0.19f, 0.81f)
-				for (fy in cornerFracs) {
+				for (k in 0 until 7) {
+					val py = (sqTop + bgEdgeFracsY[k] * cellH).toInt().coerceIn(0, h - 1)
+					val px = (sqLeft + bgEdgeFracsX[k] * cellW).toInt().coerceIn(0, w - 1)
+					val off = py * rowStride + px * pixelStride
+					if (off < 0 || off + 2 >= limit) continue
+					val r = buf.get(off).toInt() and 0xFF
+					val g = buf.get(off + 1).toInt() and 0xFF
+					val b = buf.get(off + 2).toInt() and 0xFF
+					if (!isOverlayPixel(r, g, b)) {
+						edgeR[bgCount] = r
+						edgeG[bgCount] = g
+						edgeB[bgCount] = b
+						bgCount++
+					}
+				}
+				val bgR = medianInt(edgeR, bgCount)
+				val bgG = medianInt(edgeG, bgCount)
+				val bgB = medianInt(edgeB, bgCount)
+				val bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB
+
+				// 2. Sample 9x9 inner grid (0.22..0.78) avoiding outer box border & corner badges.
+				var validCount = 0
+				var pieceCount = 0
+				var darkCount = 0
+				var whiteCoreCount = 0
+
+				for (gy in 0 until gridN) {
+					val fy = 0.22f + gy * (0.56f / (gridN - 1))
 					val py = (sqTop + fy * cellH).toInt().coerceIn(0, h - 1)
-					for (fx in cornerFracs) {
+					for (gx in 0 until gridN) {
+						val fx = 0.22f + gx * (0.56f / (gridN - 1))
 						val px = (sqLeft + fx * cellW).toInt().coerceIn(0, w - 1)
+						val idx = gy * gridN + gx
 						val off = py * rowStride + px * pixelStride
-						if (off >= 0 && off + 2 < limit) {
-							val r = buf.get(off).toInt() and 0xFF
-							val g = buf.get(off + 1).toInt() and 0xFF
-							val b = buf.get(off + 2).toInt() and 0xFF
-							if (!isOverlayPixel(r, g, b)) {
-								bgR += r; bgG += g; bgB += b; bgCount++
+						if (off < 0 || off + 2 >= limit) {
+							gridValid[idx] = false
+							continue
+						}
+						val r = buf.get(off).toInt() and 0xFF
+						val g = buf.get(off + 1).toInt() and 0xFF
+						val b = buf.get(off + 2).toInt() and 0xFF
+						if (isOverlayPixel(r, g, b)) {
+							gridValid[idx] = false
+							continue
+						}
+
+						val lu = 0.299 * r + 0.587 * g + 0.114 * b
+						gridLuma[idx] = lu.toFloat()
+						gridValid[idx] = true
+						validCount++
+
+						val manhattan = abs(r - bgR) + abs(g - bgG) + abs(b - bgB)
+						val maxC = max(r, max(g, b))
+						val minC = min(r, min(g, b))
+						val sat = maxC - minC
+
+						if (bgCount == 0 || manhattan > 42) {
+							pieceLumas[pieceCount] = lu
+							pieceCount++
+							if (lu < bgLuma - 38.0 && (lu < 118.0 || sat < 35)) {
+								darkCount++
+							}
+							if (lu >= 210.0 && sat <= 32) {
+								whiteCoreCount++
 							}
 						}
 					}
 				}
-				if (bgCount > 0) {
-					bgR /= bgCount; bgG /= bgCount; bgB /= bgCount
-				}
 
-				// Sample a 7x7 inner grid avoiding the outer red/green box border (0.20..0.80).
-				var totalSamples = 0
-				var piecePixels = 0
-				var pieceLumaSum = 0.0
-				var minLuma = 255.0
-				var maxLuma = 0.0
-				var brightestPieceLuma = 0.0
-
-				for (gy in 0..6) {
-					val fy = 0.22f + gy * (0.56f / 6f)
-					val py = (sqTop + fy * cellH).toInt().coerceIn(0, h - 1)
-					for (gx in 0..6) {
-						val fx = 0.22f + gx * (0.56f / 6f)
-						val px = (sqLeft + fx * cellW).toInt().coerceIn(0, w - 1)
-						val off = py * rowStride + px * pixelStride
-						if (off < 0 || off + 2 >= limit) continue
-						val r = buf.get(off).toInt() and 0xFF
-						val g = buf.get(off + 1).toInt() and 0xFF
-						val b = buf.get(off + 2).toInt() and 0xFF
-						if (isOverlayPixel(r, g, b)) continue
-
-						totalSamples++
-						val luma = 0.299 * r + 0.587 * g + 0.114 * b
-						if (luma < minLuma) minLuma = luma
-						if (luma > maxLuma) maxLuma = luma
-
-						val manhattan = abs(r - bgR) + abs(g - bgG) + abs(b - bgB)
-						if (bgCount == 0 || manhattan > 42) {
-							piecePixels++
-							pieceLumaSum += luma
-							if (luma > brightestPieceLuma) brightestPieceLuma = luma
+				// 3. Measure internal contour edges between adjacent valid samples.
+				var edgeHits = 0
+				var edgePairs = 0
+				for (gy in 0 until gridN) {
+					for (gx in 0 until gridN) {
+						val i = gy * gridN + gx
+						if (!gridValid[i]) continue
+						if (gx + 1 < gridN && gridValid[i + 1]) {
+							edgePairs++
+							if (abs(gridLuma[i] - gridLuma[i + 1]) >= 28f) edgeHits++
+						}
+						if (gy + 1 < gridN && gridValid[i + gridN]) {
+							edgePairs++
+							if (abs(gridLuma[i] - gridLuma[i + gridN]) >= 28f) edgeHits++
 						}
 					}
 				}
 
-				val lumaSpread = maxLuma - minLuma
-				val pieceRatio = if (totalSamples > 0) piecePixels.toDouble() / totalSamples else 0.0
-				val occupied = pieceRatio >= 0.15 && lumaSpread >= 38.0
-				val avgPieceLuma = if (piecePixels > 0) pieceLumaSum / piecePixels else 0.0
-				// White pieces have bright inner fill (high brightest core + higher mean luma); Black pieces stay dark.
-				val isWhitePiece = occupied && (brightestPieceLuma >= 210.0 || avgPieceLuma >= 145.0)
+				val invValid = if (validCount > 0) 1.0 / validCount else 0.0
+				val pieceRatio = pieceCount * invValid
+				val darkRatio = darkCount * invValid
+				val whiteRatio = whiteCoreCount * invValid
+				val edgeRatio = if (edgePairs > 0) edgeHits.toDouble() / edgePairs else 0.0
+
+				val occupied = edgeRatio >= 0.17 && (darkRatio >= 0.16 || whiteRatio >= 0.12 || pieceRatio >= 0.30)
+				val pMedian = if (occupied) medianDouble(pieceLumas, pieceCount) else 0.0
+				val isWhitePiece = occupied && (whiteRatio >= 0.10 || pMedian >= 122.0)
 
 				val fenRow = if (whitePerspective) visRow else 7 - visRow
 				val fenCol = if (whitePerspective) visCol else 7 - visCol
@@ -426,26 +497,53 @@ class ScreenBoardScanner(
 		val bw = bounds.width()
 		val bh = bounds.height()
 		if (bw < 64f || bh < 64f) return false
+		val cell = bw / 8f
+		val seamOffset = max(2, (cell * 0.06f).toInt())
 
-		var rowHits = 0
-		for (frac in floatArrayOf(0.18f, 0.5f, 0.82f)) {
-			val y = (bounds.top + bh * frac).toInt()
-			if (alternatingRowScore(buf, rowStride, pixelStride, w, h, y, bounds.left, bounds.right) >= 15.0) {
-				rowHits++
+		var vHits = 0
+		var vTotal = 0
+		for (row in 0 until 8) {
+			val y = (bounds.top + (row + 0.20f) * cell).toInt()
+			for (k in 1..7) {
+				val sx = (bounds.left + k * cell).toInt()
+				vTotal++
+				if (abs(lumaAt(buf, rowStride, pixelStride, sx + seamOffset, y, w, h) -
+						lumaAt(buf, rowStride, pixelStride, sx - seamOffset, y, w, h)) >= 18.0
+				) {
+					vHits++
+				}
 			}
 		}
-		if (rowHits < 2) return false
+		if (vHits.toDouble() / vTotal < 0.40) return false
 
-		var colHits = 0
-		for (frac in floatArrayOf(0.25f, 0.75f)) {
-			val x = (bounds.left + bw * frac).toInt()
-			if (alternatingColScore(buf, rowStride, pixelStride, w, h, x, bounds.top, bounds.bottom) >= 12.0) {
-				colHits++
+		var hHits = 0
+		var hTotal = 0
+		for (k in 1..7) {
+			val sy = (bounds.top + k * cell).toInt()
+			for (col in 0 until 8) {
+				val x1 = (bounds.left + (col + 0.18f) * cell).toInt()
+				val x2 = (bounds.left + (col + 0.82f) * cell).toInt()
+				hTotal += 2
+				if (abs(lumaAt(buf, rowStride, pixelStride, x1, sy + seamOffset, w, h) -
+						lumaAt(buf, rowStride, pixelStride, x1, sy - seamOffset, w, h)) >= 18.0
+				) {
+					hHits++
+				}
+				if (abs(lumaAt(buf, rowStride, pixelStride, x2, sy + seamOffset, w, h) -
+						lumaAt(buf, rowStride, pixelStride, x2, sy - seamOffset, w, h)) >= 18.0
+				) {
+					hHits++
+				}
 			}
 		}
-		return colHits >= 1
+		return hHits.toDouble() / hTotal >= 0.40
 	}
 
+	/**
+	 * Grid-seam chessboard detector: finds the exact 8x8 square grid even when ranks 1/2/7/8
+	 * are completely filled with pieces (where naive center-sampling fails), then snaps the
+	 * top edge to horizontal grid seams to within ~1px.
+	 */
 	private fun detectBoardBounds(
 		buf: ByteBuffer,
 		rowStride: Int,
@@ -454,140 +552,136 @@ class ScreenBoardScanner(
 		h: Int,
 	): RectF? {
 		val minDim = min(w, h).toFloat()
-		val candidates = if (w <= h) {
-			floatArrayOf(1.0f, 0.94f, 0.88f)
+		val scales = if (w <= h) {
+			floatArrayOf(1.0f, 0.96f, 0.92f, 0.88f)
 		} else {
-			floatArrayOf(0.92f, 0.80f, 0.68f)
+			floatArrayOf(0.92f, 0.84f, 0.76f, 0.68f)
 		}
 
-		for (scale in candidates) {
+		var bestCandidate: RectF? = null
+		var bestConfidence = 0.0
+
+		for (scale in scales) {
 			val size = minDim * scale
+			val cell = size / 8f
 			val left = (w - size) / 2f
 			val right = left + size
-			val found = findVerticalBandForSpan(buf, rowStride, pixelStride, w, h, left, right, size)
-			if (found != null) return found
-		}
-		return null
-	}
+			val seamOffset = max(2, (cell * 0.06f).toInt())
+			val stepY = max(2, (cell / 14f).toInt())
+			val rows = h / stepY
+			if (rows <= 0) continue
 
-	private fun findVerticalBandForSpan(
-		buf: ByteBuffer,
-		rowStride: Int,
-		pixelStride: Int,
-		w: Int,
-		h: Int,
-		left: Float,
-		right: Float,
-		size: Float,
-	): RectF? {
-		val stepY = max(4, (size / 64f).toInt())
-		val rows = h / stepY
-		var runStart = -1
-		var bestStart = -1
-		var bestEnd = -1
-		val missAllowed = 1
-		var missCount = 0
+			val maxGap = max(2, ((cell * 0.25f) / stepY).toInt())
+			var runStart = -1
+			var bestStart = -1
+			var bestEnd = -1
+			var gap = 0
+			var runScore = 0.0
+			var bestRunScore = 0.0
 
-		for (i in 0 until rows) {
-			val y = i * stepY
-			val score = alternatingRowScore(buf, rowStride, pixelStride, w, h, y, left, right)
-			if (score >= 16.0) {
-				if (runStart < 0) runStart = y
-				missCount = 0
-				val runLen = y - runStart
-				if (runLen > (bestEnd - bestStart)) {
-					bestStart = runStart
-					bestEnd = y
+			for (i in 0 until rows) {
+				val y = i * stepY
+				var hits = 0
+				var altHits = 0
+				var prevSign = 0
+				var sum = 0.0
+				for (k in 1..7) {
+					val sx = (left + k * cell).toInt()
+					val diff = lumaAt(buf, rowStride, pixelStride, sx + seamOffset, y, w, h) -
+						lumaAt(buf, rowStride, pixelStride, sx - seamOffset, y, w, h)
+					val ad = abs(diff)
+					if (ad >= 18.0) {
+						hits++
+						sum += ad
+						val sign = if (diff > 0) 1 else -1
+						if (prevSign == 0 || sign != prevSign) {
+							altHits++
+							prevSign = sign
+						}
+					}
 				}
-			} else if (runStart >= 0) {
-				missCount++
-				if (missCount > missAllowed) {
-					runStart = -1
-					missCount = 0
+				if (hits >= 5 && altHits >= 5) {
+					if (runStart < 0) {
+						runStart = i
+						runScore = 0.0
+					}
+					gap = 0
+					runScore += sum / 7.0
+					if (i - runStart > bestEnd - bestStart) {
+						bestStart = runStart
+						bestEnd = i
+						bestRunScore = runScore
+					}
+				} else if (runStart >= 0) {
+					gap++
+					if (gap > maxGap) {
+						runStart = -1
+						gap = 0
+					}
 				}
 			}
-		}
 
-		if (bestStart < 0) return null
-		val bandHeight = (bestEnd - bestStart + stepY).toFloat()
-		val ratio = bandHeight / size
-		if (ratio < 0.78f || ratio > 1.24f) return null
+			if (bestStart < 0) continue
+			val bandTop = bestStart * stepY
+			val bandBottom = bestEnd * stepY
+			val bandH = (bandBottom - bandTop).toFloat()
+			val ratio = bandH / size
+			if (ratio < 0.80f || ratio > 1.18f) continue
 
-		val centerY = (bestStart + bestEnd + stepY) / 2f
-		val top = (centerY - size / 2f).coerceIn(0f, max(0f, h - size))
-		val candidate = RectF(left, top, right, top + size)
+			val centerY = (bandTop + bandBottom) / 2f
+			val baseTop = (centerY - size / 2f).coerceIn(0f, max(0f, h - size))
 
-		var colHits = 0
-		for (frac in floatArrayOf(0.25f, 0.5f, 0.75f)) {
-			val x = (candidate.left + candidate.width() * frac).toInt()
-			if (alternatingColScore(buf, rowStride, pixelStride, w, h, x, candidate.top, candidate.bottom) >= 13.0) {
-				colHits++
+			// Snap top precisely to the 7 horizontal grid seams (within +-cell/4).
+			val searchRange = max(8, (cell * 0.25f).toInt())
+			val snapOffset = 2
+			var bestTop = baseTop
+			var bestTopEnergy = -1.0
+			for (dy in -searchRange..searchRange) {
+				val candTop = baseTop + dy
+				if (candTop < 0f || candTop + size > h) continue
+				var e = 0.0
+				for (k in 1..7) {
+					val sy = (candTop + k * cell).toInt()
+					for (col in 0 until 8) {
+						val x1 = (left + (col + 0.18f) * cell).toInt()
+						val x2 = (left + (col + 0.82f) * cell).toInt()
+						e += abs(lumaAt(buf, rowStride, pixelStride, x1, sy + snapOffset, w, h) -
+							lumaAt(buf, rowStride, pixelStride, x1, sy - snapOffset, w, h))
+						e += abs(lumaAt(buf, rowStride, pixelStride, x2, sy + snapOffset, w, h) -
+							lumaAt(buf, rowStride, pixelStride, x2, sy - snapOffset, w, h))
+					}
+				}
+				if (e > bestTopEnergy) {
+					bestTopEnergy = e
+					bestTop = candTop
+				}
+			}
+
+			// Verify horizontal seams on snapped candidate.
+			var hHits = 0
+			var hTotal = 0
+			for (k in 1..7) {
+				val sy = (bestTop + k * cell).toInt()
+				for (col in 0 until 8) {
+					for (f in floatArrayOf(0.16f, 0.34f, 0.66f, 0.84f)) {
+						val x = (left + (col + f) * cell).toInt()
+						hTotal++
+						if (abs(lumaAt(buf, rowStride, pixelStride, x, sy + seamOffset, w, h) -
+								lumaAt(buf, rowStride, pixelStride, x, sy - seamOffset, w, h)) >= 18.0
+						) {
+							hHits++
+						}
+					}
+				}
+			}
+			val hFrac = hHits.toDouble() / hTotal
+			val avgRowEnergy = bestRunScore / max(1, bestEnd - bestStart)
+			val confidence = hFrac * 100.0 + avgRowEnergy * 0.5 + if (scale == 1.0f) 15.0 else 0.0
+			if (hFrac >= 0.45 && confidence > bestConfidence) {
+				bestConfidence = confidence
+				bestCandidate = RectF(left, bestTop, right, bestTop + size)
 			}
 		}
-		return if (colHits >= 2) candidate else null
-	}
-
-	private fun alternatingRowScore(
-		buf: ByteBuffer,
-		rowStride: Int,
-		pixelStride: Int,
-		w: Int,
-		h: Int,
-		y: Int,
-		left: Float,
-		right: Float,
-	): Double {
-		val span = right - left
-		val cell = span / 8f
-		var prevLuma = lumaAt(buf, rowStride, pixelStride, (left + 0.5f * cell).toInt(), y, w, h)
-		var diffSum = 0.0
-		var alternatingCount = 0
-		var lastSign = 0
-		for (col in 1 until 8) {
-			val x = (left + (col + 0.5f) * cell).toInt()
-			val curLuma = lumaAt(buf, rowStride, pixelStride, x, y, w, h)
-			val signedDiff = curLuma - prevLuma
-			val d = abs(signedDiff)
-			val sign = if (signedDiff >= 0) 1 else -1
-			diffSum += d
-			if (d > 14.0 && (lastSign == 0 || sign != lastSign)) {
-				alternatingCount++
-				lastSign = sign
-			}
-			prevLuma = curLuma
-		}
-		return if (alternatingCount >= 5) diffSum / 7.0 else 0.0
-	}
-
-	private fun alternatingColScore(
-		buf: ByteBuffer,
-		rowStride: Int,
-		pixelStride: Int,
-		w: Int,
-		h: Int,
-		x: Int,
-		top: Float,
-		bottom: Float,
-	): Double {
-		val span = bottom - top
-		val cell = span / 8f
-		var prevLuma = lumaAt(buf, rowStride, pixelStride, x, (top + 0.5f * cell).toInt(), w, h)
-		var diffSum = 0.0
-		var alternatingCount = 0
-		var lastSign = 0
-		for (row in 1 until 8) {
-			val y = (top + (row + 0.5f) * cell).toInt()
-			val curLuma = lumaAt(buf, rowStride, pixelStride, x, y, w, h)
-			val signedDiff = curLuma - prevLuma
-			val d = abs(signedDiff)
-			val sign = if (signedDiff >= 0) 1 else -1
-			diffSum += d
-			if (d > 14.0 && (lastSign == 0 || sign != lastSign)) {
-				alternatingCount++
-				lastSign = sign
-			}
-			prevLuma = curLuma
-		}
-		return if (alternatingCount >= 5) diffSum / 7.0 else 0.0
+		return bestCandidate
 	}
 }

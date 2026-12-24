@@ -106,10 +106,18 @@ class ChessState {
 	/**
 	 * Matches a live 64-square occupancy snapshot (in FEN order: index 0 = a8, 63 = h1)
 	 * against the current position, 1-ply legal moves, and 2-ply legal sequences.
+	 * Also auto-resets if a fresh starting position (64/64 exact) appears mid-game.
 	 * Returns the list of applied UCI moves (empty if already synced or no clean match).
 	 */
 	fun syncFromOccupancy(occ: BooleanArray, isWhite: BooleanArray): List<String> {
 		if (occ.size != 64 || isWhite.size != 64) return emptyList()
+
+		// Auto-detect rematch / new game if all 64 squares match START_FEN cleanly.
+		if (history.size >= 4 && matchesStartPosition(occ, isWhite)) {
+			reset()
+			return listOf("RESET")
+		}
+
 		val baseScore = occupancyScore(occ, isWhite)
 		val baseOccMismatch = countOccMismatch(occ)
 		if (baseOccMismatch == 0 && baseScore == 0) return emptyList()
@@ -135,19 +143,20 @@ class ChessState {
 			}
 		}
 
-		// Accept clean 1-ply move immediately (ignores animations/noise where mismatch stays high).
-		if (bestMove1 != null && bestOcc1 <= 1 && bestScore1 < baseScore) {
-			applyMove(bestMove1.first, bestMove1.second)
-			return listOf("${bestMove1.first}${bestMove1.second}")
-		}
+		// Accept exact 1-ply move immediately (0 occupancy mismatch).
 		if (bestMove1 != null && bestOcc1 == 0) {
 			applyMove(bestMove1.first, bestMove1.second)
 			return listOf("${bestMove1.first}${bestMove1.second}")
 		}
+		// Accept near-exact 1-ply move if it clearly improves over base (tolerates 1 occluded square, avoids mid-drag).
+		if (bestMove1 != null && bestOcc1 == 1 && bestScore1 + 2 <= baseScore) {
+			applyMove(bestMove1.first, bestMove1.second)
+			return listOf("${bestMove1.first}${bestMove1.second}")
+		}
 
-		// 2. If a move pair happened between scans (or overlay opened after 1. e4 c6), search 2-ply moves
+		// 2. If a move pair happened between scans (or overlay opened after 1. e4 c6 / 1. e4 e5), search 2-ply moves
 		// touching mismatched squares only so this runs in under 1 millisecond.
-		if (baseOccMismatch in 2..8) {
+		if (baseOccMismatch in 2..10) {
 			val mismatchedSquares = HashSet<String>()
 			for (i in 0 until 64) {
 				val r = i / 8
@@ -184,7 +193,7 @@ class ChessState {
 				restoreTemp(savedFen, savedHistorySize)
 			}
 
-			if (bestPair != null && bestPairOcc <= 1 && bestPairScore + 2 <= baseScore) {
+			if (bestPair != null && (bestPairOcc == 0 || (bestPairOcc == 1 && bestPairScore + 2 <= baseScore))) {
 				val (m1, m2) = bestPair
 				applyMove(m1.first, m1.second)
 				applyMove(m2.first, m2.second)
@@ -201,6 +210,16 @@ class ChessState {
 		return emptyList()
 	}
 
+	private fun matchesStartPosition(occ: BooleanArray, isWhite: BooleanArray): Boolean {
+		for (i in 0 until 64) {
+			val r = i / 8
+			val expOcc = r in 0..1 || r in 6..7
+			if (occ[i] != expOcc) return false
+			if (expOcc && isWhite[i] != (r >= 6)) return false
+		}
+		return true
+	}
+
 	private fun restoreTemp(fen: String, histSize: Int) {
 		loadFen(fen)
 		while (history.size > histSize) {
@@ -208,7 +227,7 @@ class ChessState {
 		}
 	}
 
-	private fun countOccMismatch(occ: BooleanArray): Int {
+	fun countOccMismatch(occ: BooleanArray): Int {
 		var mismatches = 0
 		for (i in 0 until 64) {
 			val r = i / 8

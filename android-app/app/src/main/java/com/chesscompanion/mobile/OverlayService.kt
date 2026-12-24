@@ -186,6 +186,7 @@ class OverlayService : Service() {
 		val defaultSize = minOf(metrics.widthPixels, metrics.heightPixels).toFloat()
 		val defaultLeft = (metrics.widthPixels - defaultSize) / 2f
 		val defaultTop = (metrics.heightPixels - defaultSize) / 2f
+		settings.hasManualBounds = false
 		settings.boardBounds = RectF(defaultLeft, defaultTop, defaultLeft + defaultSize, defaultTop + defaultSize)
 		lastDrawnBestMove = null
 		redrawArrows()
@@ -232,6 +233,7 @@ class OverlayService : Service() {
 		settings.maxDepth = p.getInt("maxdepth", -1)
 		settings.arrowsHidden = p.getBoolean("hidden", false)
 		val bLeft = p.getFloat("b_left", -1f)
+		settings.hasManualBounds = p.getBoolean("has_manual_bounds", false)
 		if (bLeft >= 0f) {
 			settings.boardBounds = RectF(
 				bLeft,
@@ -250,6 +252,7 @@ class OverlayService : Service() {
 			putInt("multilines", settings.multiLines)
 			putInt("maxdepth", settings.maxDepth)
 			putBoolean("hidden", settings.arrowsHidden)
+			putBoolean("has_manual_bounds", settings.hasManualBounds)
 			settings.boardBounds?.let { b ->
 				putFloat("b_left", b.left)
 				putFloat("b_top", b.top)
@@ -365,13 +368,24 @@ class OverlayService : Service() {
 				serviceScope.launch {
 					if (!isScanning) return@launch
 					val applied = chessState.syncFromOccupancy(occ, isWhite)
+					val fen = chessState.toFen()
 					if (applied.isNotEmpty()) {
-						val fen = chessState.toFen()
 						fenInputView?.setText(fen)
-						statusText?.text = "Tracked: ${applied.joinToString(" ")}"
+						if (applied.first() == "RESET") {
+							statusText?.text = "New game detected — reset."
+						} else {
+							statusText?.text = "Tracked: ${applied.joinToString(" ")}"
+						}
 						evaluateIfMyTurn(fen)
-					} else if (analyzingFen != chessState.toFen() && chessState.getTurnColor() == settings.sideColor) {
-						evaluateIfMyTurn(chessState.toFen())
+					} else {
+						val mismatch = chessState.countOccMismatch(occ)
+						if (mismatch >= 4) {
+							statusText?.text = "Board out of sync ($mismatch sq) — tap Reset or paste FEN"
+						} else if (analyzingFen != fen && chessState.getTurnColor() == settings.sideColor) {
+							evaluateIfMyTurn(fen)
+						} else if (chessState.getTurnColor() != settings.sideColor && analyzingFen != null) {
+							evaluateIfMyTurn(fen)
+						}
 					}
 				}
 			},
@@ -380,10 +394,11 @@ class OverlayService : Service() {
 					settings.boardBounds = RectF(bounds)
 					savePrefs()
 					isScanning = true
+					analyzingFen = null
 					updateBubbleActive(true)
 					updateStartButton(true)
-					statusText?.text = "Chessboard detected — syncing..."
-					evaluateIfMyTurn(chessState.toFen())
+					statusText?.text = "Board found — syncing position..."
+					redrawArrows()
 				}
 			},
 			onBoundsChanged = { bounds ->
@@ -407,7 +422,7 @@ class OverlayService : Service() {
 			mediaProjection?.let { proj ->
 				updateBubbleActive(false)
 				statusText?.text = "Watching screen for a chessboard..."
-				it.setBounds(settings.boardBounds)
+				it.setBounds(if (settings.hasManualBounds) settings.boardBounds else null)
 				it.attachAndStart(proj)
 			}
 		}
@@ -630,11 +645,17 @@ class OverlayService : Service() {
 				isScanning = true
 				updateBubbleActive(true)
 				updateStartButton(true)
-				scanner?.setBounds(settings.boardBounds)
-				scanner?.setOrientation(settings.sideColor)
-				scanner?.resume()
 				analyzingFen = null
-				evaluateIfMyTurn(chessState.toFen())
+				if (mediaProjection != null) {
+					scanner?.setBounds(if (settings.hasManualBounds) settings.boardBounds else null)
+					scanner?.setOrientation(settings.sideColor)
+					scanner?.forceEmitNextFrame()
+					scanner?.resume()
+					statusText?.text = "Scanning & syncing board..."
+					redrawArrows()
+				} else {
+					evaluateIfMyTurn(chessState.toFen())
+				}
 			}
 		}.apply {
 			background = roundedBg(Color.rgb(16, 185, 129), 8f)
@@ -717,13 +738,25 @@ class OverlayService : Service() {
 			initialBounds = initial,
 			onConfirm = { newBounds ->
 				settings.boardBounds = RectF(newBounds)
+				settings.hasManualBounds = true
 				scanner?.setBounds(newBounds)
 				savePrefs()
 				removeSafely(calibrationView)
 				calibrationView = null
 				panelView?.visibility = View.VISIBLE
 				redrawArrows()
-				statusText?.text = "Board grid calibrated."
+				statusText?.text = "Board grid calibrated (manual)."
+			},
+			onAuto = {
+				settings.hasManualBounds = false
+				scanner?.setBounds(null)
+				scanner?.forceEmitNextFrame()
+				savePrefs()
+				removeSafely(calibrationView)
+				calibrationView = null
+				panelView?.visibility = View.VISIBLE
+				redrawArrows()
+				statusText?.text = "Auto board detection enabled."
 			},
 			onCancel = {
 				removeSafely(calibrationView)

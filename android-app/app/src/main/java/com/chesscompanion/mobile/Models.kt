@@ -42,4 +42,5 @@ data class OverlaySettings(
 	var maxDepth: Int = -1, // -1 means infinite
 	var arrowsHidden: Boolean = false,
 	var boardBounds: RectF? = null,
+	var hasManualBounds: Boolean = false,
 )

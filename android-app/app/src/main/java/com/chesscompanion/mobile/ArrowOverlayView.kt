@@ -190,9 +190,9 @@ class ArrowOverlayView(context: Context) : View(context) {
 				val bx = endPoint.x - cosA * headLen
 				val by = endPoint.y - sinA * headLen
 
-				val strokeW = cellSize * if (isBest) 0.15f else 0.11f
-				haloPaint.strokeWidth = strokeW + 6f
-				haloPaint.alpha = (alpha * 0.45f).toInt()
+				val strokeW = cellSize * if (isBest) 0.145f else 0.105f
+				haloPaint.strokeWidth = strokeW + 4f
+				haloPaint.alpha = (alpha * 0.28f).toInt()
 				canvas.drawLine(sx, sy, bx, by, haloPaint)
 
 				val arrowColor = if (isBest) Color.rgb(16, 185, 129) else Color.rgb(17, 24, 39)

@@ -20,6 +20,7 @@ class CalibrationOverlayView(
 	context: Context,
 	initialBounds: RectF,
 	private val onConfirm: (RectF) -> Unit,
+	private val onAuto: () -> Unit,
 	private val onCancel: () -> Unit,
 ) : View(context) {
 
@@ -55,6 +56,7 @@ class CalibrationOverlayView(
 	}
 	private val btnBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 	private val confirmBtn = RectF()
+	private val autoBtn = RectF()
 	private val cancelBtn = RectF()
 	private val minSize = dp(120f)
 	private val handleRadius = dp(9f)
@@ -98,26 +100,32 @@ class CalibrationOverlayView(
 			canvas.drawText("Drag to move · pull any corner to fit board", screenW / 2f, labelY, textPaint)
 
 			// Action buttons below (or above if near bottom edge)
-			val btnW = dp(116f)
+			val btnW = dp(92f)
 			val btnH = dp(42f)
-			val gap = dp(12f)
+			val gap = dp(10f)
+			val totalW = btnW * 3 + gap * 2
 			val preferBelow = boardRect.bottom + dp(18f) + btnH <= screenH - dp(18f)
 			val btnTop = if (preferBelow) {
 				boardRect.bottom + dp(18f)
 			} else {
 				max(dp(56f), boardRect.top - dp(18f) - btnH)
 			}
-			cancelBtn.set(screenW / 2f - btnW - gap / 2f, btnTop, screenW / 2f - gap / 2f, btnTop + btnH)
-			confirmBtn.set(screenW / 2f + gap / 2f, btnTop, screenW / 2f + btnW + gap / 2f, btnTop + btnH)
+			val startX = screenW / 2f - totalW / 2f
+			cancelBtn.set(startX, btnTop, startX + btnW, btnTop + btnH)
+			autoBtn.set(startX + btnW + gap, btnTop, startX + btnW * 2 + gap, btnTop + btnH)
+			confirmBtn.set(startX + btnW * 2 + gap * 2, btnTop, startX + totalW, btnTop + btnH)
 
 			btnBgPaint.color = Color.rgb(38, 42, 48)
 			canvas.drawRoundRect(cancelBtn, dp(10f), dp(10f), btnBgPaint)
+			btnBgPaint.color = Color.rgb(55, 65, 81)
+			canvas.drawRoundRect(autoBtn, dp(10f), dp(10f), btnBgPaint)
 			btnBgPaint.color = Color.rgb(16, 185, 129)
 			canvas.drawRoundRect(confirmBtn, dp(10f), dp(10f), btnBgPaint)
 
 			val textBaselineOffset = dp(5f)
 			textPaint.color = Color.WHITE
 			canvas.drawText("Cancel", cancelBtn.centerX(), cancelBtn.centerY() + textBaselineOffset, textPaint)
+			canvas.drawText("Auto", autoBtn.centerX(), autoBtn.centerY() + textBaselineOffset, textPaint)
 			textPaint.color = Color.rgb(11, 13, 16)
 			canvas.drawText("Save", confirmBtn.centerX(), confirmBtn.centerY() + textBaselineOffset, textPaint)
 			textPaint.color = Color.WHITE
@@ -137,6 +145,10 @@ class CalibrationOverlayView(
 			MotionEvent.ACTION_DOWN -> {
 				if (confirmBtn.contains(x, y)) {
 					onConfirm(RectF(boardRect))
+					return true
+				}
+				if (autoBtn.contains(x, y)) {
+					onAuto()
 					return true
 				}
 				if (cancelBtn.contains(x, y)) {
