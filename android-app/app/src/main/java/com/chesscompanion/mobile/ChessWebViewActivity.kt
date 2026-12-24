@@ -99,6 +99,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 	@Volatile private var nativeSearchId: Int = 0
 	private var popupDialog: AlertDialog? = null
 	private var popupWebView: WebView? = null
+	private var pendingOverlayColor: String? = null
 
 	private val overlayProjectionLauncher =
 		registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -107,10 +108,13 @@ class ChessWebViewActivity : AppCompatActivity() {
 					action = OverlayService.ACTION_START
 					putExtra(OverlayService.EXTRA_RESULT_CODE, result.resultCode)
 					putExtra(OverlayService.EXTRA_RESULT_DATA, result.data)
+					pendingOverlayColor?.let { putExtra(OverlayService.EXTRA_INITIAL_COLOR, it) }
 				}
+				pendingOverlayColor = null
 				ContextCompat.startForegroundService(this, serviceIntent)
 				Toast.makeText(this, "Screen Overlay active over this site.", Toast.LENGTH_SHORT).show()
 			} else {
+				pendingOverlayColor = null
 				Toast.makeText(this, "Screen capture permission denied.", Toast.LENGTH_SHORT).show()
 			}
 		}
@@ -121,7 +125,8 @@ class ChessWebViewActivity : AppCompatActivity() {
 			overlayProjectionLauncher.launch(mgr.createScreenCaptureIntent())
 		}
 
-	private fun startScreenOverlayInPlace() {
+	private fun startScreenOverlayInPlace(initialColor: String? = null) {
+		pendingOverlayColor = initialColor
 		if (!Settings.canDrawOverlays(this)) {
 			Toast.makeText(this, "Allow 'Display over other apps' first.", Toast.LENGTH_LONG).show()
 			startActivity(
@@ -671,7 +676,14 @@ class ChessWebViewActivity : AppCompatActivity() {
 		@JavascriptInterface
 		fun launchScreenOverlay() {
 			runOnUiThread {
-				startScreenOverlayInPlace()
+				startScreenOverlayInPlace(null)
+			}
+		}
+
+		@JavascriptInterface
+		fun launchScreenOverlayWithColor(color: String) {
+			runOnUiThread {
+				startScreenOverlayInPlace(color)
 			}
 		}
 	}

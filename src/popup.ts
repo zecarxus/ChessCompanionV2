@@ -659,11 +659,20 @@ export const loadPopup = () => {
 			} catch {
 				if (hasCanvasBoard()) {
 					const bridge = (window as unknown as {
-						ChessCompanionNative?: { launchScreenOverlay?: () => void }
+						ChessCompanionNative?: {
+							launchScreenOverlay?: () => void
+							launchScreenOverlayWithColor?: (color: string) => void
+						}
 					}).ChessCompanionNative
-					if (bridge?.launchScreenOverlay) {
+					if (bridge?.launchScreenOverlay || bridge?.launchScreenOverlayWithColor) {
+						parent.style.display = "none"
+						localStorage.setItem("cc-popup", "false")
 						toast("Canvas board detected — starting Screen Overlay...", "#10b981")
-						bridge.launchScreenOverlay()
+						if (manualColorOverride && bridge.launchScreenOverlayWithColor) {
+							bridge.launchScreenOverlayWithColor(currentColor.innerText)
+						} else if (bridge.launchScreenOverlay) {
+							bridge.launchScreenOverlay()
+						}
 					} else {
 						toast("Canvas board detected — go Home → 5. System Screen Overlay to scan this board!", "#d97706")
 					}

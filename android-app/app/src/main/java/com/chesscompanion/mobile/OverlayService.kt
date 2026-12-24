@@ -56,6 +56,7 @@ class OverlayService : Service() {
 		const val ACTION_STOP = "com.chesscompanion.mobile.ACTION_STOP_OVERLAY"
 		const val EXTRA_RESULT_CODE = "result_code"
 		const val EXTRA_RESULT_DATA = "result_data"
+		const val EXTRA_INITIAL_COLOR = "initial_color"
 		private const val CHANNEL_ID = "cc_overlay_channel"
 		private const val NOTIFICATION_ID = 1001
 		private const val PREFS_NAME = "cc_overlay_prefs"
@@ -78,6 +79,7 @@ class OverlayService : Service() {
 	private lateinit var panelParams: WindowManager.LayoutParams
 
 	private val settings = OverlaySettings()
+	private var orientationManuallyLocked: Boolean = false
 	private var lastEval: EvalResult? = null
 	private var lastDrawnBestMove: String? = null
 	private var analyzingFen: String? = null
@@ -181,8 +183,18 @@ class OverlayService : Service() {
 			}
 		}
 
+		val initialColor = intent?.getStringExtra(EXTRA_INITIAL_COLOR)
+		if (initialColor == "Black" || initialColor == "White") {
+			settings.sideColor = if (initialColor == "Black") SideColor.BLACK else SideColor.WHITE
+			orientationManuallyLocked = true
+			savePrefs()
+		}
+
 		try {
 			setupOverlays()
+			if (initialColor == "Black" || initialColor == "White") {
+				applySideColorSelection(settings.sideColor, fromAuto = false)
+			}
 			if (mediaProjection != null && resultCode == Activity.RESULT_OK && resultData != null) {
 				scanner?.attachAndStart(mediaProjection!!)
 			}
@@ -361,7 +373,7 @@ class OverlayService : Service() {
 		).apply {
 			gravity = Gravity.TOP or Gravity.START
 			x = dp(12f)
-			y = dp(76f)
+			y = dp(50f)
 		}
 		attachDragAndClick(bubble, bubbleParams) { togglePanel() }
 		bubbleView = bubble
@@ -384,7 +396,7 @@ class OverlayService : Service() {
 		).apply {
 			gravity = Gravity.TOP or Gravity.START
 			x = dp(68f)
-			y = dp(80f)
+			y = dp(54f)
 		}
 		attachDragAndClick(quickColor, quickColorParams) {
 			val next = if (settings.sideColor == SideColor.WHITE) SideColor.BLACK else SideColor.WHITE
@@ -443,7 +455,8 @@ class OverlayService : Service() {
 						evaluateIfMyTurn(fen)
 					} else {
 						val mismatch = chessState.countOccMismatch(occ, ignoreMask)
-						val cleanMatch = chessState.hasCleanScreenMatch(occ, isWhite, ignoreMask)
+						val colorMismatch = chessState.countColorMismatch(occ, isWhite, ignoreMask)
+						val cleanMatch = mismatch == 0 && colorMismatch <= 1
 						val bestUci = lastEval?.lines?.firstOrNull()?.moves?.firstOrNull()
 						val evalTurnColor = lastEval?.fen?.split(" ")?.getOrNull(1)?.let {
 							if (it == "b") SideColor.BLACK else SideColor.WHITE
@@ -451,23 +464,20 @@ class OverlayService : Service() {
 						val evalConsistent = bestUci == null ||
 							evalTurnColor != turnColor ||
 							chessState.isMoveConsistentWithScreen(bestUci, evalTurnColor, occ, isWhite, ignoreMask)
-						if (mismatch >= 1 || !evalConsistent) {
-							if (!cleanMatch || !evalConsistent) {
-								consecutiveMismatchFrames++
-								val threshold = if (mismatch >= 3) 4 else 5
-								if (consecutiveMismatchFrames >= threshold) {
-									isOutOfSync = true
-									updateBubbleState(active = true, outOfSync = true)
-									clearActiveEval()
-									statusText?.text = if (chessState.toMoveListText().isBlank()) {
-										"Mid-game board — tap Paste FEN or start new game"
-									} else {
-										"Out of sync ($mismatch sq) — tap W↔B, Paste FEN, or Reset"
-									}
+						if (!cleanMatch || !evalConsistent) {
+							consecutiveMismatchFrames++
+							val threshold = if (mismatch >= 3 || colorMismatch >= 3) 3 else 5
+							if (consecutiveMismatchFrames >= threshold) {
+								isOutOfSync = true
+								updateBubbleState(active = true, outOfSync = true)
+								clearActiveEval()
+								statusText?.text = if (chessState.toMoveListText().isBlank()) {
+									"Mid-game board — tap Paste FEN or start new game"
+								} else {
+									"Out of sync (${mismatch}occ/${colorMismatch}col) — tap W↔B, Paste FEN, or Reset"
 								}
 							}
-						}
-						if (cleanMatch && evalConsistent) {
+						} else {
 							consecutiveMismatchFrames = 0
 							isOutOfSync = false
 							updateBubbleState(active = true, outOfSync = false)
@@ -540,6 +550,7 @@ class OverlayService : Service() {
 			},
 		).also {
 			it.setOrientation(settings.sideColor)
+			it.setManualOrientationLock(orientationManuallyLocked)
 			pushOverlayExclusionRects()
 			mediaProjection?.let { proj ->
 				updateBubbleState(active = false, outOfSync = false)
@@ -614,6 +625,7 @@ class OverlayService : Service() {
 
 	private fun applySideColorSelection(color: SideColor, fromAuto: Boolean) {
 		if (!fromAuto) {
+			orientationManuallyLocked = true
 			scanner?.setManualOrientationLock(true)
 		}
 		if (settings.sideColor == color && fromAuto) return
@@ -926,6 +938,7 @@ class OverlayService : Service() {
 					lastScreenOcc = null
 					lastScreenWhite = null
 					lastScreenIgnore = null
+					orientationManuallyLocked = false
 					scanner?.resetAutoOrientation(unlock = true)
 					updateBubbleState(active = isScanning, outOfSync = false)
 					fenDisplay.text = chessState.toFen()

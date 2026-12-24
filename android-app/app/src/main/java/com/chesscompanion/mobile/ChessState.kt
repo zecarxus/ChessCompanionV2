@@ -125,43 +125,49 @@ class ChessState {
 
 		val baseScore = occupancyScore(occ, isWhite, ignoreMask)
 		val baseOccMismatch = countOccMismatch(occ, ignoreMask)
-		if (baseOccMismatch == 0 && baseScore == 0) return emptyList()
-
-		// 1. Search all 1-ply legal moves
-		val moves1 = generateLegalMoves()
-		var bestMove1: Pair<String, String>? = null
-		var bestScore1 = Int.MAX_VALUE
-		var bestOcc1 = Int.MAX_VALUE
+		val baseColorMismatch = countColorMismatch(occ, isWhite, ignoreMask)
+		if (baseOccMismatch == 0 && baseColorMismatch == 0) return emptyList()
 
 		val savedFen = toFen()
 		val savedHistorySize = history.size
+		val turn1White = turn == 'w'
+
+		// 1. Strict color-verified 1-ply search
+		val moves1 = generateLegalMoves()
+		var bestMove1: Pair<String, String>? = null
+		var bestColor1 = Int.MAX_VALUE
+		var bestScore1 = Int.MAX_VALUE
+		var bestOcc1 = Int.MAX_VALUE
 
 		for (m in moves1) {
+			if (!isDestColorValid(m.second, turn1White, occ, isWhite, ignoreMask)) continue
 			if (!applyMove(m.first, m.second)) continue
-			val s = occupancyScore(occ, isWhite, ignoreMask)
 			val o = countOccMismatch(occ, ignoreMask)
+			val c = countColorMismatch(occ, isWhite, ignoreMask)
+			val s = occupancyScore(occ, isWhite, ignoreMask)
 			restoreTemp(savedFen, savedHistorySize)
-			if (o < bestOcc1 || (o == bestOcc1 && s < bestScore1)) {
+			if (o < bestOcc1 || (o == bestOcc1 && (c < bestColor1 || (c == bestColor1 && s < bestScore1)))) {
 				bestOcc1 = o
+				bestColor1 = c
 				bestScore1 = s
 				bestMove1 = m
 			}
 		}
 
-		// Accept exact 1-ply legal move immediately (0 occupancy mismatch, <= 4 color noise squares).
-		if (bestMove1 != null && bestOcc1 == 0 && bestScore1 <= 4 && bestScore1 + 2 <= baseScore) {
+		if (bestMove1 != null && bestOcc1 == 0 && bestColor1 == 0 && (baseOccMismatch > 0 || bestColor1 < baseColorMismatch)) {
 			applyMove(bestMove1.first, bestMove1.second)
 			return listOf("${bestMove1.first}${bestMove1.second}")
 		}
 
-		// 2. If a move pair happened between scans (or overlay opened after 1. e4 c6 / 1. e4 e5), search 2-ply moves
-		// touching mismatched squares only so this runs in under 1 millisecond.
-		if (baseOccMismatch in 2..10) {
+		// 2. Color-strict 2-ply search (triggers even when baseOccMismatch == 1 for fast AI capture+recapture!)
+		if (baseOccMismatch in 1..10 || baseColorMismatch >= 1) {
 			val mismatchedSquares = collectMismatchedSquares(occ, isWhite, ignoreMask)
 			val candidate1 = moves1.filter { it.first in mismatchedSquares || it.second in mismatchedSquares }
 			var bestPair: Pair<Pair<String, String>, Pair<String, String>>? = null
+			var bestPairColor = Int.MAX_VALUE
 			var bestPairScore = Int.MAX_VALUE
 			var bestPairOcc = Int.MAX_VALUE
+			val turn2White = !turn1White
 
 			for (m1 in candidate1) {
 				if (!applyMove(m1.first, m1.second)) continue
@@ -170,12 +176,20 @@ class ChessState {
 				val histAfter1 = history.size
 				for (m2 in moves2) {
 					if (m2.first !in mismatchedSquares && m2.second !in mismatchedSquares) continue
+					if (!isDestColorValid(m2.second, turn2White, occ, isWhite, ignoreMask)) continue
+					if (m1.second != m2.first && m1.second != m2.second &&
+						!isDestColorValid(m1.second, turn1White, occ, isWhite, ignoreMask)
+					) {
+						continue
+					}
 					if (!applyMove(m2.first, m2.second)) continue
-					val s = occupancyScore(occ, isWhite, ignoreMask)
 					val o = countOccMismatch(occ, ignoreMask)
+					val c = countColorMismatch(occ, isWhite, ignoreMask)
+					val s = occupancyScore(occ, isWhite, ignoreMask)
 					restoreTemp(fenAfter1, histAfter1)
-					if (o < bestPairOcc || (o == bestPairOcc && s < bestPairScore)) {
+					if (o < bestPairOcc || (o == bestPairOcc && (c < bestPairColor || (c == bestPairColor && s < bestPairScore)))) {
 						bestPairOcc = o
+						bestPairColor = c
 						bestPairScore = s
 						bestPair = m1 to m2
 					}
@@ -183,16 +197,32 @@ class ChessState {
 				restoreTemp(savedFen, savedHistorySize)
 			}
 
-			if (bestPair != null && bestPairOcc == 0 && bestPairScore <= 3) {
+			if (bestPair != null && bestPairOcc == 0 && bestPairColor == 0) {
 				val (m1, m2) = bestPair
 				applyMove(m1.first, m1.second)
 				applyMove(m2.first, m2.second)
 				return listOf("${m1.first}${m1.second}", "${m2.first}${m2.second}")
 			}
+			if (bestMove1 != null && bestOcc1 == 0 && bestColor1 <= 2 &&
+				(baseOccMismatch > 0 || bestColor1 < baseColorMismatch) &&
+				(bestPair == null || bestPairOcc > 0 || bestColor1 <= bestPairColor)
+			) {
+				applyMove(bestMove1.first, bestMove1.second)
+				return listOf("${bestMove1.first}${bestMove1.second}")
+			}
+			if (bestPair != null && bestPairOcc == 0 && bestPairColor <= 2) {
+				val (m1, m2) = bestPair
+				applyMove(m1.first, m1.second)
+				applyMove(m2.first, m2.second)
+				return listOf("${m1.first}${m1.second}", "${m2.first}${m2.second}")
+			}
+		} else if (bestMove1 != null && bestOcc1 == 0 && bestColor1 <= 2 && (baseOccMismatch > 0 || bestColor1 < baseColorMismatch)) {
+			applyMove(bestMove1.first, bestMove1.second)
+			return listOf("${bestMove1.first}${bestMove1.second}")
 		}
 
-		// 3. Fast 3-ply catchup when opened after move 2 (e.g. 1. e4 e5 2. Nf3) or fast premove sequences.
-		if (baseOccMismatch in 2..12) {
+		// 3. Fast color-strict 3-ply catchup when opened after move 2 or rapid premove sequences
+		if (baseOccMismatch in 1..12 || baseColorMismatch >= 2) {
 			val match3 = search3Ply(occ, isWhite, ignoreMask, baseScore)
 			if (match3 != null) {
 				for (m in match3) applyMove(m.first, m.second)
@@ -200,11 +230,11 @@ class ChessState {
 			}
 		}
 
-		// 4. Self-heal from 1–2 recent mis-tracked moves by checking rollback + 1-ply/2-ply re-match.
-		if (history.isNotEmpty() && baseOccMismatch >= 1) {
+		// 4. Extended self-heal from up to 4 recent mis-tracked plies (2 full turns)
+		if (history.isNotEmpty() && (baseOccMismatch >= 1 || baseColorMismatch >= 2)) {
 			val backupFen = savedFen
 			val backupHist = history.toList()
-			for (stepsBack in 1..minOf(2, backupHist.size)) {
+			for (stepsBack in 1..minOf(4, backupHist.size)) {
 				loadFen(backupFen)
 				history.clear()
 				history.addAll(backupHist)
@@ -224,6 +254,19 @@ class ChessState {
 
 		// Intentionally do NOT apply speculative fallback moves — corrupted state causes permanent desync.
 		return emptyList()
+	}
+
+	private fun isDestColorValid(
+		toSq: String,
+		movedWhite: Boolean,
+		occ: BooleanArray,
+		isWhite: BooleanArray,
+		ignoreMask: BooleanArray,
+	): Boolean {
+		val rc = squareToRC(toSq) ?: return true
+		val idx = rc.first * 8 + rc.second
+		if (idx < ignoreMask.size && ignoreMask[idx]) return true
+		return occ[idx] && isWhite[idx] == movedWhite
 	}
 
 	private fun collectMismatchedSquares(
@@ -269,13 +312,16 @@ class ChessState {
 				if (!applyMove(m2.first, m2.second)) continue
 				val fen2 = toFen()
 				val hist2 = history.size
+				val turn3White = turn == 'w'
 				val moves3 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
 				for (m3 in moves3.take(14)) {
+					if (!isDestColorValid(m3.second, turn3White, occ, isWhite, ignoreMask)) continue
 					if (!applyMove(m3.first, m3.second)) continue
 					val o = countOccMismatch(occ, ignoreMask)
+					val c = countColorMismatch(occ, isWhite, ignoreMask)
 					val s = occupancyScore(occ, isWhite, ignoreMask)
 					restoreTemp(fen2, hist2)
-					if (o == 0 && s <= 2 && s < baseScore && s < bestScore) {
+					if (o == 0 && c <= 1 && s < baseScore && s < bestScore) {
 						bestScore = s
 						bestTriple = listOf(m1, m2, m3)
 						if (s == 0) {
@@ -298,25 +344,29 @@ class ChessState {
 	): List<Pair<String, String>>? {
 		val savedFen = toFen()
 		val savedHist = history.size
+		val t1White = turn == 'w'
 		val moves1 = generateLegalMoves()
 		for (m1 in moves1) {
+			if (!isDestColorValid(m1.second, t1White, occ, isWhite, ignoreMask)) continue
 			if (!applyMove(m1.first, m1.second)) continue
-			val s = occupancyScore(occ, isWhite, ignoreMask)
+			val c = countColorMismatch(occ, isWhite, ignoreMask)
 			val o = countOccMismatch(occ, ignoreMask)
 			restoreTemp(savedFen, savedHist)
-			if (o == 0 && s <= 1) return listOf(m1)
+			if (o == 0 && c <= 1) return listOf(m1)
 		}
 		val mismatched = collectMismatchedSquares(occ, isWhite, ignoreMask)
+		val t2White = !t1White
 		for (m1 in moves1.filter { it.first in mismatched || it.second in mismatched }) {
 			if (!applyMove(m1.first, m1.second)) continue
 			val fen1 = toFen()
 			val hist1 = history.size
 			for (m2 in generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }) {
+				if (!isDestColorValid(m2.second, t2White, occ, isWhite, ignoreMask)) continue
 				if (!applyMove(m2.first, m2.second)) continue
-				val s = occupancyScore(occ, isWhite, ignoreMask)
+				val c = countColorMismatch(occ, isWhite, ignoreMask)
 				val o = countOccMismatch(occ, ignoreMask)
 				restoreTemp(fen1, hist1)
-				if (o == 0 && s <= 1) {
+				if (o == 0 && c <= 1) {
 					restoreTemp(savedFen, savedHist)
 					return listOf(m1, m2)
 				}
@@ -405,11 +455,30 @@ class ChessState {
 		return mismatches
 	}
 
+	fun countColorMismatch(
+		occ: BooleanArray,
+		isWhite: BooleanArray,
+		ignoreMask: BooleanArray = EMPTY_IGNORE,
+	): Int {
+		var mismatches = 0
+		for (i in 0 until 64) {
+			if (i < ignoreMask.size && ignoreMask[i]) continue
+			val r = i / 8
+			val c = i % 8
+			val piece = board[r][c]
+			if (piece != '.' && occ[i]) {
+				val expectedWhite = piece in 'A'..'Z'
+				if (isWhite[i] != expectedWhite) mismatches++
+			}
+		}
+		return mismatches
+	}
+
 	fun hasCleanScreenMatch(
 		occ: BooleanArray,
 		isWhite: BooleanArray,
 		ignoreMask: BooleanArray = EMPTY_IGNORE,
-	): Boolean = occupancyScore(occ, isWhite, ignoreMask) <= 4 && countOccMismatch(occ, ignoreMask) == 0
+	): Boolean = countOccMismatch(occ, ignoreMask) == 0 && countColorMismatch(occ, isWhite, ignoreMask) <= 1
 
 	private fun occupancyScore(
 		occ: BooleanArray,
@@ -424,10 +493,10 @@ class ChessState {
 			val piece = board[r][c]
 			val expectedOcc = piece != '.'
 			if (occ[i] != expectedOcc) {
-				score += 3
+				score += 10
 			} else if (expectedOcc) {
 				val expectedWhite = piece in 'A'..'Z'
-				if (isWhite[i] != expectedWhite) score += 1
+				if (isWhite[i] != expectedWhite) score += 4
 			}
 		}
 		return score

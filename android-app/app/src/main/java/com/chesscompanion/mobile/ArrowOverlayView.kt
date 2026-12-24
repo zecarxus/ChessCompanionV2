@@ -53,7 +53,7 @@ class ArrowOverlayView(context: Context) : View(context) {
 
 	private val fromBoxFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
 		style = Paint.Style.FILL
-		color = Color.argb(68, 239, 68, 68)
+		color = Color.argb(26, 239, 68, 68)
 	}
 
 	private val fromBoxStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -63,7 +63,7 @@ class ArrowOverlayView(context: Context) : View(context) {
 
 	private val toBoxFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
 		style = Paint.Style.FILL
-		color = Color.argb(68, 16, 185, 129)
+		color = Color.argb(26, 16, 185, 129)
 	}
 
 	private val toBoxStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

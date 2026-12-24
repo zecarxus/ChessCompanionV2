@@ -525,6 +525,7 @@ class ScreenBoardScanner(
 	private val gridLuma = FloatArray(81)
 	private val gridValid = BooleanArray(81)
 	private val pieceLumas = DoubleArray(81)
+	private val coreLumas = DoubleArray(25)
 
 	private fun distSqToSegment(px: Float, py: Float, x1: Float, y1: Float, x2: Float, y2: Float): Float {
 		val vx = x2 - x1
@@ -655,11 +656,11 @@ class ScreenBoardScanner(
 				var validCount = 0
 				var pieceCount = 0
 				var darkCount = 0
-				var darkAbsCount = 0
 				var whiteCoreCount = 0
 				var centerValid = 0
-				var centerBright = 0
-				var centerDark = 0
+				var centerSolidDark = 0
+				var centerBrightWhite = 0
+				var centerBrightAboveBg = 0
 
 				for (gy in 0 until gridN) {
 					val fy = 0.22f + gy * (0.56f / (gridN - 1))
@@ -695,15 +696,20 @@ class ScreenBoardScanner(
 						val maxC = max(r, max(g, b))
 						val minC = min(r, min(g, b))
 						val sat = maxC - minC
-						val isDarkPx = (lu < bgLuma - 34.0 && (lu < 122.0 || sat < 38)) || (bgLuma < 90.0 && lu < 45.0)
-						if (isDarkPx) darkAbsCount++
+						val isDarkPx = (lu < bgLuma - 34.0 && (lu < 122.0 || sat < 42)) || (bgLuma < 90.0 && lu < 45.0)
+						val isBrightCore = lu >= 166.0 && (sat <= 92 || maxC >= 200)
 
-						if (inCenterY && gx in 2..6) {
+						if (inCenterY && gx in 2..6 && centerValid < 25) {
+							coreLumas[centerValid] = lu
 							centerValid++
-							if (lu < 118.0 || isDarkPx) {
-								centerDark++
-							} else if (lu >= 158.0 && sat <= 78) {
-								centerBright++
+							if (lu < 108.0 || (isDarkPx && lu < 125.0)) {
+								centerSolidDark++
+							}
+							if (isBrightCore) {
+								centerBrightWhite++
+								if (lu > bgLuma + 16.0) {
+									centerBrightAboveBg++
+								}
 							}
 						}
 
@@ -711,7 +717,7 @@ class ScreenBoardScanner(
 							pieceLumas[pieceCount] = lu
 							pieceCount++
 							if (isDarkPx) darkCount++
-							if (lu >= 175.0 && sat <= 72 && !isDarkPx) {
+							if (isBrightCore && !isDarkPx) {
 								whiteCoreCount++
 							}
 						}
@@ -739,20 +745,40 @@ class ScreenBoardScanner(
 				val invValid = if (validCount > 0) 1.0 / validCount else 0.0
 				val pieceRatio = pieceCount * invValid
 				val darkRatio = darkCount * invValid
-				val darkAbsRatio = darkAbsCount * invValid
 				val whiteRatio = whiteCoreCount * invValid
 				val edgeRatio = if (edgePairs > 0) edgeHits.toDouble() / edgePairs else 0.0
 
-				val occupied = (edgeRatio >= 0.15 || (edgeRatio >= 0.11 && pieceRatio >= 0.34)) &&
-					(darkRatio >= 0.12 || whiteRatio >= 0.10 || pieceRatio >= 0.25)
-				val pMedian = if (occupied) medianDouble(pieceLumas, pieceCount) else 0.0
-				val centerBrightRatio = if (centerValid > 0) centerBright.toDouble() / centerValid else 0.0
-				val centerDarkRatio = if (centerValid > 0) centerDark.toDouble() / centerValid else 0.0
-				val isWhitePiece = occupied && (
-					whiteRatio >= 0.08 ||
-						pMedian >= 114.0 ||
-						(centerBrightRatio >= 0.32 && centerDarkRatio <= 0.45 && darkAbsRatio <= 0.38)
-					)
+				val occupied = (edgeRatio >= 0.14 || (edgeRatio >= 0.10 && pieceRatio >= 0.30)) &&
+					(darkRatio >= 0.10 || whiteRatio >= 0.08 || pieceRatio >= 0.22)
+
+				val isWhitePiece = if (!occupied) {
+					false
+				} else {
+					val pMedian = medianDouble(pieceLumas, pieceCount)
+					var coreMedian = 0.0
+					var coreP80 = 0.0
+					if (centerValid > 0) {
+						coreLumas.sort(0, centerValid)
+						coreMedian = coreLumas[centerValid / 2]
+						val idx80 = ((centerValid - 1) * 4) / 5
+						coreP80 = coreLumas[idx80]
+					}
+					if (bgLuma >= 175.0) {
+						// Light/pale-cream or mint highlight square (ChessPoint pale cream / Lichess highlight):
+						// Solid Black pieces turn the center dark (coreMedian low, centerSolidDark high),
+						// while hollow/solid White pieces keep bright interior inside their outline.
+						coreMedian >= 155.0 ||
+							(centerBrightWhite >= 8 && centerSolidDark <= 8 && centerBrightWhite > centerSolidDark) ||
+							(coreP80 >= 188.0 && centerSolidDark <= 7)
+					} else {
+						// Dark square: White pieces ALWAYS expose bright white core pixels above bgLuma,
+						// whereas Black pieces stay dark throughout the 5x5 core.
+						centerBrightAboveBg >= 3 ||
+							(coreP80 >= 168.0 && coreP80 > bgLuma + 15.0) ||
+							pMedian >= 132.0 ||
+							(whiteRatio >= 0.09 && darkRatio < 0.38)
+					}
+				}
 
 				outOcc[fenIdx] = occupied
 				outWhite[fenIdx] = isWhitePiece
