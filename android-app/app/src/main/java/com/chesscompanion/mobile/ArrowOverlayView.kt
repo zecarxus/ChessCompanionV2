@@ -19,6 +19,7 @@ class ArrowOverlayView(context: Context) : View(context) {
 	private var sideColor: SideColor = SideColor.WHITE
 	private var hidden: Boolean = false
 	private var showGridGuide: Boolean = false
+	private var lastDrawSignature: String = ""
 
 	// Reusable drawing state to avoid allocations inside onDraw()
 	private val windowOrigin = IntArray(2)
@@ -82,8 +83,51 @@ class ArrowOverlayView(context: Context) : View(context) {
 		isHidden: Boolean,
 		showGuide: Boolean = false,
 	) {
+		val deduped = if (evalLines.isEmpty() || maxArrows <= 0) {
+			emptyList()
+		} else {
+			val seen = HashSet<String>(maxArrows)
+			val list = ArrayList<EvalLine>(minOf(maxArrows, evalLines.size))
+			for (line in evalLines) {
+				val uci = line.moves.firstOrNull() ?: continue
+				if (uci.length < 4) continue
+				val sqKey = uci.substring(0, 4)
+				if (seen.add(sqKey)) {
+					list.add(line)
+					if (list.size >= maxArrows) break
+				}
+			}
+			list
+		}
+
+		val sigBuilder = StringBuilder(96)
+		if (bounds == null) {
+			sigBuilder.append("null")
+		} else {
+			sigBuilder.append(bounds.left.toInt()).append(',')
+				.append(bounds.top.toInt()).append(',')
+				.append(bounds.right.toInt()).append(',')
+				.append(bounds.bottom.toInt())
+		}
+		sigBuilder.append('|').append(if (isHidden) '1' else '0')
+			.append(if (showGuide) '1' else '0')
+			.append(if (perspective == SideColor.WHITE) 'W' else 'B')
+			.append('|')
+		val best = deduped.firstOrNull()
+		if (best != null) {
+			for (i in deduped.indices) {
+				val line = deduped[i]
+				val uci = line.moves.firstOrNull() ?: continue
+				val alpha = (LichessClient.arrowOpacity(best, line, perspective) * 255).toInt().coerceIn(20, 255)
+				sigBuilder.append(uci, 0, 4).append(':').append(i == 0).append(':').append(alpha).append(';')
+			}
+		}
+		val sig = sigBuilder.toString()
+		if (sig == lastDrawSignature) return
+		lastDrawSignature = sig
+
 		boardBounds = bounds?.let { RectF(it) }
-		lines = evalLines
+		lines = deduped
 		multiLines = maxArrows
 		sideColor = perspective
 		hidden = isHidden
@@ -214,6 +258,76 @@ class ArrowOverlayView(context: Context) : View(context) {
 			}
 		} finally {
 			canvas.restore()
+		}
+	}
+
+	companion object {
+		private fun squareCenter(uciSquare: String, bounds: RectF, perspective: SideColor): PointF? {
+			if (uciSquare.length < 2) return null
+			val file = uciSquare[0] - 'a'
+			val rank = uciSquare[1].digitToIntOrNull() ?: return null
+			if (file !in 0..7 || rank !in 1..8) return null
+			val cellW = bounds.width() / 8f
+			val cellH = bounds.height() / 8f
+			val col = if (perspective == SideColor.WHITE) file else 7 - file
+			val row = if (perspective == SideColor.WHITE) 8 - rank else rank - 1
+			return PointF(
+				bounds.left + (col + 0.5f) * cellW,
+				bounds.top + (row + 0.5f) * cellH,
+			)
+		}
+
+		fun computeScreenArrows(
+			bounds: RectF?,
+			lines: List<EvalLine>,
+			maxArrows: Int,
+			perspective: SideColor,
+		): List<ScreenBoardScanner.ArrowSegment> {
+			if (bounds == null || lines.isEmpty()) return emptyList()
+			val cellSize = bounds.width() / 8f
+			val count = minOf(maxArrows, lines.size)
+			val seen = HashSet<String>(count)
+			val result = ArrayList<ScreenBoardScanner.ArrowSegment>(count)
+			for (i in lines.indices) {
+				val uci = lines[i].moves.firstOrNull() ?: continue
+				if (uci.length < 4) continue
+				if (!seen.add(uci.substring(0, 4))) continue
+				val start = squareCenter(uci.substring(0, 2), bounds, perspective) ?: continue
+				val end = squareCenter(uci.substring(2, 4), bounds, perspective) ?: continue
+				val isBest = result.isEmpty()
+				val angle = atan2((end.y - start.y).toDouble(), (end.x - start.x).toDouble())
+				val headLen = cellSize * if (isBest) 0.36f else 0.31f
+				val headHalfW = cellSize * if (isBest) 0.21f else 0.17f
+				val tailTrim = cellSize * 0.18f
+				val strokeW = cellSize * if (isBest) 0.145f else 0.105f
+
+				val cosA = cos(angle).toFloat()
+				val sinA = sin(angle).toFloat()
+				val sx = start.x + cosA * tailTrim
+				val sy = start.y + sinA * tailTrim
+				val bx = end.x - cosA * headLen
+				val by = end.y - sinA * headLen
+				val perpX = -sinA * headHalfW
+				val perpY = cosA * headHalfW
+
+				result.add(
+					ScreenBoardScanner.ArrowSegment(
+						sx = sx,
+						sy = sy,
+						bx = bx,
+						by = by,
+						ex = end.x,
+						ey = end.y,
+						halfStroke = (strokeW + 4f) * 0.5f,
+						h1x = bx + perpX,
+						h1y = by + perpY,
+						h2x = bx - perpX,
+						h2y = by - perpY,
+					),
+				)
+				if (result.size >= count) break
+			}
+			return result
 		}
 	}
 }

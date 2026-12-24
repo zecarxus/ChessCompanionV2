@@ -1,17 +1,24 @@
 package com.chesscompanion.mobile
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -24,7 +31,9 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -87,6 +96,48 @@ class ChessWebViewActivity : AppCompatActivity() {
 	private var nativeEngine: StockfishEngine? = null
 	@Volatile private var nativeSearchId: Int = 0
 
+	private val overlayProjectionLauncher =
+		registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+			if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+				val serviceIntent = Intent(this, OverlayService::class.java).apply {
+					action = OverlayService.ACTION_START
+					putExtra(OverlayService.EXTRA_RESULT_CODE, result.resultCode)
+					putExtra(OverlayService.EXTRA_RESULT_DATA, result.data)
+				}
+				ContextCompat.startForegroundService(this, serviceIntent)
+				Toast.makeText(this, "Screen Overlay active over this site.", Toast.LENGTH_SHORT).show()
+			} else {
+				Toast.makeText(this, "Screen capture permission denied.", Toast.LENGTH_SHORT).show()
+			}
+		}
+
+	private val overlayNotifLauncher =
+		registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+			val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+			overlayProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+		}
+
+	private fun startScreenOverlayInPlace() {
+		if (!Settings.canDrawOverlays(this)) {
+			Toast.makeText(this, "Allow 'Display over other apps' first.", Toast.LENGTH_LONG).show()
+			startActivity(
+				Intent(
+					Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+					Uri.parse("package:$packageName"),
+				),
+			)
+			return
+		}
+		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+			ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+		) {
+			overlayNotifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+			return
+		}
+		val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+		overlayProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+	}
+
 	@SuppressLint("SetJavaScriptEnabled")
 	override fun onCreate(savedInstanceState: Bundle?) {
 		super.onCreate(savedInstanceState)
@@ -131,6 +182,10 @@ class ChessWebViewActivity : AppCompatActivity() {
 			settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
 			settings.useWideViewPort = true
 			settings.loadWithOverviewMode = true
+			settings.mediaPlaybackRequiresUserGesture = false
+			settings.javaScriptCanOpenWindowsAutomatically = true
+			CookieManager.getInstance().setAcceptCookie(true)
+			CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 			defaultUserAgent = settings.userAgentString
 			addJavascriptInterface(NativeBridge(), "ChessCompanionNative")
 			webChromeClient = WebChromeClient()
@@ -382,14 +437,6 @@ class ChessWebViewActivity : AppCompatActivity() {
 						}
 					}
 				};
-				var origOpen = window.open;
-				window.open = function(url) {
-					if (url && typeof url === "string") {
-						window.ChessCompanionNative.openExternal(url);
-						return null;
-					}
-					return origOpen ? origOpen.apply(window, arguments) : null;
-				};
 			})();
 		""".trimIndent()
 
@@ -477,6 +524,13 @@ class ChessWebViewActivity : AppCompatActivity() {
 		fun stopNativeAnalysis() {
 			nativeSearchId++
 			nativeEngine?.stop()
+		}
+
+		@JavascriptInterface
+		fun launchScreenOverlay() {
+			runOnUiThread {
+				startScreenOverlayInPlace()
+			}
 		}
 	}
 

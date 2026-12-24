@@ -425,17 +425,23 @@ export const loadPopup = () => {
 
 		const bestEval = parse(info.evaluation)
 		const maxLines = Math.min(info.lines.length, parseInt(currentMultiline.innerText))
-		const items: ArrowDrawItem[] = []
-		for (let i = maxLines - 1; i >= 0; i--) {
+		const picked: ArrowDrawItem[] = []
+		const seenMoves = new Set<string>()
+		for (let i = 0; i < maxLines; i++) {
 			const line = info.lines[i]
 			const move = line?.moves?.[0]
 			if (!move || move.length < 4) continue
 
 			const from = move.slice(0, 2)
 			const to = move.slice(2, 4)
+			const sqKey = `${from}${to}`
+			if (seenMoves.has(sqKey)) continue
+			seenMoves.add(sqKey)
+
 			const evaluation = parse(line.evaluation)
-			if (i === 0 || evaluation === bestEval) {
-				items.push({ from, to, opacity: 1, isBest: i === 0 })
+			const isBest = picked.length === 0
+			if (isBest || evaluation === bestEval) {
+				picked.push({ from, to, opacity: 1, isBest })
 				continue
 			}
 
@@ -447,9 +453,10 @@ export const loadPopup = () => {
 				if (diff > 0.5) return 0.56
 				return 0.72
 			})()
-			items.push({ from, to, opacity, isBest: false })
+			picked.push({ from, to, opacity, isBest: false })
 		}
-		renderArrows(items)
+		picked.reverse()
+		renderArrows(picked)
 	}
 
 	let lastDetectedPerspective: "White" | "Black" | null = null
@@ -602,7 +609,15 @@ export const loadPopup = () => {
 				chess = getChess()
 			} catch {
 				if (hasCanvasBoard()) {
-					toast("Canvas board detected — go Home → 5. System Screen Overlay to scan this board!", "#d97706")
+					const bridge = (window as unknown as {
+						ChessCompanionNative?: { launchScreenOverlay?: () => void }
+					}).ChessCompanionNative
+					if (bridge?.launchScreenOverlay) {
+						toast("Canvas board detected — starting Screen Overlay...", "#10b981")
+						bridge.launchScreenOverlay()
+					} else {
+						toast("Canvas board detected — go Home → 5. System Screen Overlay to scan this board!", "#d97706")
+					}
 				} else {
 					toast("No readable board found yet. Open an active game, or use Screen Overlay for canvas boards.")
 				}
@@ -674,6 +689,14 @@ export const loadPopup = () => {
 	const lichessButton = document.getElementById("cc-lichess-button") as HTMLButtonElement
 	lichessButton.addEventListener("click", () => {
 		if (!gameExists()) return
-		window.open(`https://lichess.org/analysis/standard/${info.game!.fen().replaceAll(" ", "_")}`, "_blank")
+		const url = `https://lichess.org/analysis/standard/${info.game!.fen().replaceAll(" ", "_")}`
+		const bridge = (window as unknown as {
+			ChessCompanionNative?: { openExternal?: (u: string) => void }
+		}).ChessCompanionNative
+		if (bridge?.openExternal) {
+			bridge.openExternal(url)
+			return
+		}
+		window.open(url, "_blank")
 	})
 }

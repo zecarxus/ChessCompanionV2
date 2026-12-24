@@ -1,6 +1,6 @@
 import type { Chess } from "chess.js"
 import { clearArrows, isArrowsAttached, loadArrows } from "./arrows.js"
-import { getActiveBoardElement, getBoardKey, getChess } from "./content.js"
+import { getActiveBoardElement, getBoardKey, getChess, isBoardDragging } from "./content.js"
 import { cloudEval } from "./lichess.js"
 import type { Config } from "./types.js"
 import { colorLog } from "./util.js"
@@ -46,6 +46,7 @@ export const registerColorSyncHandler = (fn: () => void) => {
 
 let lastEmitMs = 0
 let lastEmitDepth = 0
+let searchStartMs = 0
 let emitTimer: ReturnType<typeof setTimeout> | null = null
 let workerStallTimer: ReturnType<typeof setTimeout> | null = null
 let preferNativeEngine = false
@@ -103,6 +104,7 @@ export const info: Info = {
 }
 
 let lastBoardKey = ""
+let lastAnalyzedState = ""
 let checker: ReturnType<typeof setInterval> | null = null
 let moveObserver: MutationObserver | null = null
 let checkDebounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -114,26 +116,39 @@ const scheduleEmit = (force = false) => {
 	const cb = activeCallback
 	if (!cb) return
 	const now = Date.now()
-	if (force || now - lastEmitMs >= 80 || info.depth > lastEmitDepth) {
-		if (emitTimer) {
-			clearTimeout(emitTimer)
-			emitTimer = null
-		}
-		lastEmitMs = now
-		lastEmitDepth = info.depth
-		cb()
-		return
-	}
-	if (!emitTimer) {
-		emitTimer = setTimeout(() => {
-			emitTimer = null
-			if (activeCallback && activeSearchId === currentSearchId) {
-				lastEmitMs = Date.now()
-				lastEmitDepth = info.depth
-				activeCallback()
+	if (!force) {
+		if (lastEmitMs === 0 && info.depth < 5 && now - searchStartMs < 85) {
+			if (!emitTimer) {
+				emitTimer = setTimeout(() => {
+					emitTimer = null
+					if (activeCallback && analysisActive && !info.waitingForOpponent) {
+						scheduleEmit(true)
+					}
+				}, 85)
 			}
-		}, 80)
+			return
+		}
+		if (lastEmitMs !== 0 && now - lastEmitMs < 110) {
+			if (!emitTimer) {
+				emitTimer = setTimeout(() => {
+					emitTimer = null
+					if (activeCallback && analysisActive && !info.waitingForOpponent) {
+						lastEmitMs = Date.now()
+						lastEmitDepth = info.depth
+						activeCallback()
+					}
+				}, 110)
+			}
+			return
+		}
 	}
+	if (emitTimer) {
+		clearTimeout(emitTimer)
+		emitTimer = null
+	}
+	lastEmitMs = now
+	lastEmitDepth = info.depth
+	cb()
 }
 
 const launchPendingSearch = () => {
@@ -146,6 +161,7 @@ const launchPendingSearch = () => {
 	info.lines = makeDefaultLines()
 	lastEmitMs = 0
 	lastEmitDepth = 0
+	searchStartMs = Date.now()
 
 	if (workerMultiPv !== s.multiPv) {
 		workerMultiPv = s.multiPv
@@ -245,6 +261,9 @@ const runNativeEval = (searchId: number, fen: string, turn: "w" | "b", multiPv: 
 	const mode = (document.getElementById("cc-current-engine") as HTMLSpanElement | null)?.textContent === "ASM" ? "ASM" : "Single"
 	activeSearchId = searchId
 	pendingSearch = null
+	lastEmitMs = 0
+	lastEmitDepth = 0
+	searchStartMs = Date.now()
 	native.startNativeAnalysis(searchId, fen, turn, mode, multiPv, maxD)
 	return true
 }
@@ -331,12 +350,15 @@ const createWorker = (workerPath: string | null) => {
 
 export const updateEngine = () => {
 	preferNativeEngine = false
+	lastAnalyzedState = ""
 	createWorker(desiredPath())
+	if (analysisActive) recheckTurnNow()
 }
 
 const ensureWatchers = (callback: () => unknown) => {
 	const checkBoardChange = () => {
 		if (!analysisActive) return
+		if (isBoardDragging()) return
 		const activeBoard = getActiveBoardElement()
 		if (activeBoard && !isArrowsAttached(activeBoard)) {
 			try {
@@ -372,7 +394,18 @@ const ensureWatchers = (callback: () => unknown) => {
 	checker = setInterval(checkBoardChange, 120)
 
 	if (!moveObserver) {
-		moveObserver = new MutationObserver(() => triggerFastCheck())
+		moveObserver = new MutationObserver((mutations) => {
+			let relevant = false
+			for (const m of mutations) {
+				const t = m.target as HTMLElement | null
+				if (t && (t.closest?.("#cc-parent") || t.tagName === "svg" || t.tagName === "line" || t.tagName === "rect")) {
+					continue
+				}
+				relevant = true
+				break
+			}
+			if (relevant) triggerFastCheck()
+		})
 		// Observe class, style (Chessground/React transform moves), and data-piece across the DOM.
 		moveObserver.observe(document.body, {
 			childList: true,
@@ -400,7 +433,8 @@ const stopWatchers = () => {
 	}
 }
 
-export const startEval = async (chess: Chess, callback: () => unknown) => {
+export const startEval = async (chess: Chess, callback: () => unknown, forceRestart = false) => {
+	const wasActive = analysisActive
 	analysisActive = true
 	activeCallback = callback
 	try {
@@ -409,10 +443,25 @@ export const startEval = async (chess: Chess, callback: () => unknown) => {
 		// Board may briefly re-mount between games
 	}
 
+	const fen = chess.fen()
+	const myTurn = getSelectedTurn()
+	const stateKey = `${fen}|${myTurn}`
+	if (!forceRestart && wasActive && stateKey === lastAnalyzedState && (info.waitingForOpponent || info.depth > 0 || activeSearchId !== 0 || pendingSearch !== null)) {
+		info.game = chess
+		lastBoardKey = getBoardKey()
+		ensureWatchers(callback)
+		scheduleEmit(true)
+		return
+	}
+	lastAnalyzedState = stateKey
+	if (emitTimer) {
+		clearTimeout(emitTimer)
+		emitTimer = null
+	}
+
 	const searchId = ++currentSearchId
 	const targetLines = multilines || 3
 	const targetDepth = maxDepth === null ? -1 : maxDepth
-	const fen = chess.fen()
 
 	info.game = chess
 	info.cloud = false
@@ -425,7 +474,6 @@ export const startEval = async (chess: Chess, callback: () => unknown) => {
 	clearArrows()
 
 	// If it's the opponent's turn, stay hidden until it returns to our turn!
-	const myTurn = getSelectedTurn()
 	if (chess.turn() !== myTurn) {
 		info.waitingForOpponent = true
 		activeSearchId = 0
@@ -493,8 +541,9 @@ export const startEval = async (chess: Chess, callback: () => unknown) => {
 
 export const recheckTurnNow = () => {
 	if (!analysisActive || !activeCallback) return
+	lastAnalyzedState = ""
 	try {
-		startEval(getChess(), activeCallback)
+		startEval(getChess(), activeCallback, true)
 	} catch {
 		// ignore
 	}
@@ -502,6 +551,7 @@ export const recheckTurnNow = () => {
 
 export const stopEval = (callback: () => unknown) => {
 	analysisActive = false
+	lastAnalyzedState = ""
 	currentSearchId++
 	activeSearchId = 0
 	pendingSearch = null

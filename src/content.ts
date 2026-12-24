@@ -186,7 +186,7 @@ const extractPieceFromSquareEl = (sqEl: Element): string | null => {
 		if (cls) return cls
 	}
 
-	const candidates = sqEl.querySelectorAll("[class], svg, piece")
+	const candidates = sqEl.querySelectorAll("[class], svg, piece, div, span")
 	for (const el of Array.from(candidates)) {
 		const cls = el.getAttribute("class") ?? ""
 		const parsed = parsePieceToken(cls)
@@ -195,6 +195,26 @@ const extractPieceFromSquareEl = (sqEl: Element): string | null => {
 		if (aria) return aria
 		const title = parsePieceToken(el.getAttribute("data-testid") ?? "")
 		if (title) return title
+		const inlineStyle = el.getAttribute("style") ?? ""
+		if (inlineStyle.includes("url(")) {
+			const bgParsed = parsePieceToken(inlineStyle)
+			if (bgParsed) return bgParsed
+		}
+		try {
+			const bgImg = getComputedStyle(el).backgroundImage
+			if (bgImg && bgImg !== "none" && bgImg.includes("url(")) {
+				const parsedBg = parsePieceToken(bgImg)
+				if (parsedBg) return parsedBg
+			}
+		} catch {
+			// Ignore detached/shadow computed style read errors
+		}
+	}
+
+	const sqStyle = sqEl.getAttribute("style") ?? ""
+	if (sqStyle.includes("url(")) {
+		const parsedSq = parsePieceToken(sqStyle)
+		if (parsedSq) return parsedSq
 	}
 
 	const text = (sqEl.textContent ?? "").trim()
@@ -361,12 +381,24 @@ export const hasCanvasBoard = (): boolean => {
 	for (const root of getAllRoots()) {
 		for (const el of Array.from(root.querySelectorAll("canvas"))) {
 			const r = el.getBoundingClientRect()
-			if (r.width >= 180 && r.height >= 180 && Math.abs(r.width - r.height) < r.width * 0.25) {
+			if (r.width >= 200 && r.height >= 200) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+export const isBoardDragging = (): boolean => {
+	const info = findActiveBoardInfo()
+	if (!info) return false
+	if (info.kind === "chesscom") {
+		return !!info.board.querySelector(".piece.dragging, .dragging")
+	}
+	if (info.kind === "chessground") {
+		return !!info.board.querySelector("piece.dragging")
+	}
+	return !!info.board.querySelector(".dragging, [data-dragging='true']")
 }
 
 /**

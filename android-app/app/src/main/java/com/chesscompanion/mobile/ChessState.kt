@@ -127,8 +127,8 @@ class ChessState {
 		val baseOccMismatch = countOccMismatch(occ, ignoreMask)
 		if (baseOccMismatch == 0 && baseScore == 0) return emptyList()
 
-		// 1. Search all 1-ply pseudo-legal moves
-		val moves1 = generatePseudoLegalMoves()
+		// 1. Search all 1-ply legal moves
+		val moves1 = generateLegalMoves()
 		var bestMove1: Pair<String, String>? = null
 		var bestScore1 = Int.MAX_VALUE
 		var bestOcc1 = Int.MAX_VALUE
@@ -148,13 +148,8 @@ class ChessState {
 			}
 		}
 
-		// Accept exact 1-ply move immediately (0 occupancy mismatch).
-		if (bestMove1 != null && bestOcc1 == 0 && bestScore1 < baseScore) {
-			applyMove(bestMove1.first, bestMove1.second)
-			return listOf("${bestMove1.first}${bestMove1.second}")
-		}
-		// Accept 1-ply with at most 1 occluded square only if it strictly improves by >= 3 (avoids mid-drag & panel noise).
-		if (bestMove1 != null && bestOcc1 == 1 && bestScore1 + 3 <= baseScore) {
+		// Accept exact 1-ply legal move immediately (0 occupancy mismatch, <= 2 color noise squares).
+		if (bestMove1 != null && bestOcc1 == 0 && bestScore1 <= 2 && bestScore1 < baseScore) {
 			applyMove(bestMove1.first, bestMove1.second)
 			return listOf("${bestMove1.first}${bestMove1.second}")
 		}
@@ -162,18 +157,7 @@ class ChessState {
 		// 2. If a move pair happened between scans (or overlay opened after 1. e4 c6 / 1. e4 e5), search 2-ply moves
 		// touching mismatched squares only so this runs in under 1 millisecond.
 		if (baseOccMismatch in 2..10) {
-			val mismatchedSquares = HashSet<String>()
-			for (i in 0 until 64) {
-				if (i < ignoreMask.size && ignoreMask[i]) continue
-				val r = i / 8
-				val c = i % 8
-				val expectedOcc = board[r][c] != '.'
-				val expectedWhite = board[r][c] in 'A'..'Z'
-				if (occ[i] != expectedOcc || (expectedOcc && isWhite[i] != expectedWhite)) {
-					mismatchedSquares.add(rcToSquare(r, c))
-				}
-			}
-
+			val mismatchedSquares = collectMismatchedSquares(occ, isWhite, ignoreMask)
 			val candidate1 = moves1.filter { it.first in mismatchedSquares || it.second in mismatchedSquares }
 			var bestPair: Pair<Pair<String, String>, Pair<String, String>>? = null
 			var bestPairScore = Int.MAX_VALUE
@@ -181,7 +165,7 @@ class ChessState {
 
 			for (m1 in candidate1) {
 				if (!applyMove(m1.first, m1.second)) continue
-				val moves2 = generatePseudoLegalMoves()
+				val moves2 = generateLegalMoves()
 				val fenAfter1 = toFen()
 				val histAfter1 = history.size
 				for (m2 in moves2) {
@@ -199,7 +183,7 @@ class ChessState {
 				restoreTemp(savedFen, savedHistorySize)
 			}
 
-			if (bestPair != null && (bestPairOcc == 0 || (bestPairOcc == 1 && bestPairScore + 3 <= baseScore))) {
+			if (bestPair != null && bestPairOcc == 0 && bestPairScore <= 2) {
 				val (m1, m2) = bestPair
 				applyMove(m1.first, m1.second)
 				applyMove(m2.first, m2.second)
@@ -272,7 +256,7 @@ class ChessState {
 		val mismatched = collectMismatchedSquares(occ, isWhite, ignoreMask)
 		if (mismatched.isEmpty()) return null
 
-		val moves1 = generatePseudoLegalMoves().filter { it.first in mismatched || it.second in mismatched }
+		val moves1 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
 		var bestTriple: List<Pair<String, String>>? = null
 		var bestScore = Int.MAX_VALUE
 
@@ -280,18 +264,18 @@ class ChessState {
 			if (!applyMove(m1.first, m1.second)) continue
 			val fen1 = toFen()
 			val hist1 = history.size
-			val moves2 = generatePseudoLegalMoves().filter { it.first in mismatched || it.second in mismatched }
+			val moves2 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
 			for (m2 in moves2.take(14)) {
 				if (!applyMove(m2.first, m2.second)) continue
 				val fen2 = toFen()
 				val hist2 = history.size
-				val moves3 = generatePseudoLegalMoves().filter { it.first in mismatched || it.second in mismatched }
+				val moves3 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
 				for (m3 in moves3.take(14)) {
 					if (!applyMove(m3.first, m3.second)) continue
 					val o = countOccMismatch(occ, ignoreMask)
 					val s = occupancyScore(occ, isWhite, ignoreMask)
 					restoreTemp(fen2, hist2)
-					if (o == 0 && s < baseScore && s < bestScore) {
+					if (o == 0 && s <= 2 && s < baseScore && s < bestScore) {
 						bestScore = s
 						bestTriple = listOf(m1, m2, m3)
 						if (s == 0) {
@@ -314,7 +298,7 @@ class ChessState {
 	): List<Pair<String, String>>? {
 		val savedFen = toFen()
 		val savedHist = history.size
-		val moves1 = generatePseudoLegalMoves()
+		val moves1 = generateLegalMoves()
 		for (m1 in moves1) {
 			if (!applyMove(m1.first, m1.second)) continue
 			val s = occupancyScore(occ, isWhite, ignoreMask)
@@ -327,7 +311,7 @@ class ChessState {
 			if (!applyMove(m1.first, m1.second)) continue
 			val fen1 = toFen()
 			val hist1 = history.size
-			for (m2 in generatePseudoLegalMoves().filter { it.first in mismatched || it.second in mismatched }) {
+			for (m2 in generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }) {
 				if (!applyMove(m2.first, m2.second)) continue
 				val s = occupancyScore(occ, isWhite, ignoreMask)
 				val o = countOccMismatch(occ, ignoreMask)
@@ -449,8 +433,9 @@ class ChessState {
 		return score
 	}
 
-	private fun generatePseudoLegalMoves(): List<Pair<String, String>> {
+	private fun generateLegalMoves(): List<Pair<String, String>> {
 		val result = ArrayList<Pair<String, String>>(36)
+		val movingWhite = turn == 'w'
 		for (fr in 0..7) {
 			for (fc in 0..7) {
 				val ch = board[fr][fc]
@@ -461,7 +446,7 @@ class ChessState {
 						if (fr == tr && fc == tc) continue
 						if (isTurnPiece(board[tr][tc])) continue
 						val to = rcToSquare(tr, tc)
-						if (isPseudoLegalMove(from, to)) {
+						if (isPseudoLegalMove(from, to) && leavesKingSafe(fr, fc, tr, tc, movingWhite)) {
 							result.add(from to to)
 						}
 					}
@@ -469,6 +454,100 @@ class ChessState {
 			}
 		}
 		return result
+	}
+
+	private fun leavesKingSafe(fr: Int, fc: Int, tr: Int, tc: Int, movingWhite: Boolean): Boolean {
+		val moving = board[fr][fc]
+		val captured = board[tr][tc]
+		var epCapRow = -1
+		var epCapPiece = '.'
+		if ((moving == 'P' || moving == 'p') && fc != tc && captured == '.') {
+			epCapRow = if (moving == 'P') tr + 1 else tr - 1
+			if (epCapRow in 0..7) {
+				epCapPiece = board[epCapRow][tc]
+				board[epCapRow][tc] = '.'
+			}
+		}
+		board[fr][fc] = '.'
+		board[tr][tc] = moving
+
+		var kr = -1
+		var kc = -1
+		val kingChar = if (movingWhite) 'K' else 'k'
+		outer@ for (r in 0..7) {
+			for (c in 0..7) {
+				if (board[r][c] == kingChar) {
+					kr = r
+					kc = c
+					break@outer
+				}
+			}
+		}
+		val safe = kr < 0 || !isSquareAttacked(kr, kc, !movingWhite)
+
+		board[fr][fc] = moving
+		board[tr][tc] = captured
+		if (epCapRow in 0..7) board[epCapRow][tc] = epCapPiece
+		return safe
+	}
+
+	private fun isSquareAttacked(tr: Int, tc: Int, byWhite: Boolean): Boolean {
+		// Pawns
+		val pRow = if (byWhite) tr + 1 else tr - 1
+		val pawnChar = if (byWhite) 'P' else 'p'
+		if (pRow in 0..7) {
+			if (tc - 1 >= 0 && board[pRow][tc - 1] == pawnChar) return true
+			if (tc + 1 <= 7 && board[pRow][tc + 1] == pawnChar) return true
+		}
+		// Knights
+		val knightChar = if (byWhite) 'N' else 'n'
+		for (i in 0 until 8) {
+			val nr = tr + KNIGHT_DR[i]
+			val nc = tc + KNIGHT_DC[i]
+			if (nr in 0..7 && nc in 0..7 && board[nr][nc] == knightChar) return true
+		}
+		// King
+		val kingChar = if (byWhite) 'K' else 'k'
+		for (dr in -1..1) {
+			for (dc in -1..1) {
+				if (dr == 0 && dc == 0) continue
+				val nr = tr + dr
+				val nc = tc + dc
+				if (nr in 0..7 && nc in 0..7 && board[nr][nc] == kingChar) return true
+			}
+		}
+		// Sliding orthogonal (Rook / Queen)
+		val rookChar = if (byWhite) 'R' else 'r'
+		val queenChar = if (byWhite) 'Q' else 'q'
+		for (d in 0 until 4) {
+			var r = tr + ORTHO_DR[d]
+			var c = tc + ORTHO_DC[d]
+			while (r in 0..7 && c in 0..7) {
+				val ch = board[r][c]
+				if (ch != '.') {
+					if (ch == rookChar || ch == queenChar) return true
+					break
+				}
+				r += ORTHO_DR[d]
+				c += ORTHO_DC[d]
+			}
+		}
+		// Sliding diagonal (Bishop / Queen)
+		val bishopChar = if (byWhite) 'B' else 'b'
+		for (d in 0 until 4) {
+			var r = tr + DIAG_DR[d]
+			var c = tc + DIAG_DC[d]
+			while (r in 0..7 && c in 0..7) {
+				val ch = board[r][c]
+				if (ch != '.') {
+					if (ch == bishopChar || ch == queenChar) return true
+					break
+				}
+				r += DIAG_DR[d]
+				c += DIAG_DC[d]
+			}
+		}
+		return false
 	}
 
 	private fun isPseudoLegalMove(from: String, to: String): Boolean {
@@ -508,13 +587,17 @@ class ChessState {
 			'k' -> when {
 				adr <= 1 && adc <= 1 -> true
 				moving == 'K' && from == "e1" && to == "g1" && 'K' in castling &&
-					board[7][5] == '.' && board[7][6] == '.' && board[7][7] == 'R' -> true
+					board[7][5] == '.' && board[7][6] == '.' && board[7][7] == 'R' &&
+					!isSquareAttacked(7, 4, false) && !isSquareAttacked(7, 5, false) -> true
 				moving == 'K' && from == "e1" && to == "c1" && 'Q' in castling &&
-					board[7][1] == '.' && board[7][2] == '.' && board[7][3] == '.' && board[7][0] == 'R' -> true
+					board[7][1] == '.' && board[7][2] == '.' && board[7][3] == '.' && board[7][0] == 'R' &&
+					!isSquareAttacked(7, 4, false) && !isSquareAttacked(7, 3, false) -> true
 				moving == 'k' && from == "e8" && to == "g8" && 'k' in castling &&
-					board[0][5] == '.' && board[0][6] == '.' && board[0][7] == 'r' -> true
+					board[0][5] == '.' && board[0][6] == '.' && board[0][7] == 'r' &&
+					!isSquareAttacked(0, 4, true) && !isSquareAttacked(0, 5, true) -> true
 				moving == 'k' && from == "e8" && to == "c8" && 'q' in castling &&
-					board[0][1] == '.' && board[0][2] == '.' && board[0][3] == '.' && board[0][0] == 'r' -> true
+					board[0][1] == '.' && board[0][2] == '.' && board[0][3] == '.' && board[0][0] == 'r' &&
+					!isSquareAttacked(0, 4, true) && !isSquareAttacked(0, 3, true) -> true
 				else -> false
 			}
 			else -> false
@@ -614,5 +697,11 @@ class ChessState {
 		const val START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 		private val VALID_PIECES = setOf('p', 'n', 'b', 'r', 'q', 'k', 'P', 'N', 'B', 'R', 'Q', 'K')
 		private val EMPTY_IGNORE = BooleanArray(64)
+		private val KNIGHT_DR = intArrayOf(-2, -2, -1, -1, 1, 1, 2, 2)
+		private val KNIGHT_DC = intArrayOf(-1, 1, -2, 2, -2, 2, -1, 1)
+		private val ORTHO_DR = intArrayOf(-1, 1, 0, 0)
+		private val ORTHO_DC = intArrayOf(0, 0, -1, 1)
+		private val DIAG_DR = intArrayOf(-1, -1, 1, 1)
+		private val DIAG_DC = intArrayOf(-1, 1, -1, 1)
 	}
 }

@@ -435,19 +435,23 @@ class OverlayService : Service() {
 						val bestUci = lastEval?.lines?.firstOrNull()?.moves?.firstOrNull()
 						val evalConsistent = bestUci == null ||
 							chessState.isMoveConsistentWithScreen(bestUci, settings.sideColor, occ, isWhite, ignoreMask)
-						if (mismatch >= 3 || (cleanMatch && !evalConsistent)) {
-							consecutiveMismatchFrames++
-							if (consecutiveMismatchFrames >= 4 || (cleanMatch && !evalConsistent)) {
-								isOutOfSync = true
-								updateBubbleState(active = true, outOfSync = true)
-								clearActiveEval()
-								statusText?.text = if (chessState.toMoveListText().isBlank()) {
-									"Mid-game board — tap Paste FEN or start new game"
-								} else {
-									"Out of sync ($mismatch sq) — tap W↔B, Paste FEN, or Reset"
+						if (mismatch >= 1 || !evalConsistent) {
+							if (!cleanMatch || !evalConsistent) {
+								consecutiveMismatchFrames++
+								val threshold = if (mismatch >= 3) 4 else 5
+								if (consecutiveMismatchFrames >= threshold) {
+									isOutOfSync = true
+									updateBubbleState(active = true, outOfSync = true)
+									clearActiveEval()
+									statusText?.text = if (chessState.toMoveListText().isBlank()) {
+										"Mid-game board — tap Paste FEN or start new game"
+									} else {
+										"Out of sync ($mismatch sq) — tap W↔B, Paste FEN, or Reset"
+									}
 								}
 							}
-						} else if (cleanMatch) {
+						}
+						if (cleanMatch && evalConsistent) {
 							consecutiveMismatchFrames = 0
 							isOutOfSync = false
 							updateBubbleState(active = true, outOfSync = false)
@@ -456,8 +460,6 @@ class OverlayService : Service() {
 							} else if (chessState.getTurnColor() != settings.sideColor && analyzingFen != null) {
 								evaluateIfMyTurn(fen)
 							}
-						} else {
-							consecutiveMismatchFrames = 0
 						}
 					}
 				}
@@ -468,7 +470,12 @@ class OverlayService : Service() {
 					savePrefs()
 					isScanning = true
 					isOutOfSync = false
+					consecutiveMismatchFrames = 0
+					lastScreenOcc = null
+					lastScreenWhite = null
+					lastScreenIgnore = null
 					analyzingFen = null
+					scanner?.setDrawnArrows(emptyList())
 					updateBubbleState(active = true, outOfSync = false)
 					updateStartButton(true)
 					statusText?.text = "Board found — syncing position..."
@@ -556,9 +563,16 @@ class OverlayService : Service() {
 		if (settings.sideColor == color && fromAuto) return
 		settings.sideColor = color
 		colorText?.text = "Current color: ${color.label}"
+		lastScreenOcc = null
+		lastScreenWhite = null
+		lastScreenIgnore = null
+		consecutiveMismatchFrames = 0
+		isOutOfSync = false
+		scanner?.setDrawnArrows(emptyList())
 		scanner?.setOrientation(color)
 		savePrefs()
 		updateQuickColorUi()
+		updateBubbleState(active = isScanning, outOfSync = false)
 		statusText?.text = if (fromAuto) {
 			"Auto-detected ${color.label} at bottom."
 		} else {
@@ -1044,21 +1058,22 @@ class OverlayService : Service() {
 	}
 
 	private fun redrawArrows() {
-		var linesToDraw = if (isOutOfSync) emptyList() else (lastEval?.lines ?: emptyList())
-		val occ = lastScreenOcc
-		val white = lastScreenWhite
-		val ignore = lastScreenIgnore
+		val myTurn = chessState.getTurnColor() == settings.sideColor
+		var linesToDraw = if (isOutOfSync || !myTurn) emptyList() else (lastEval?.lines ?: emptyList())
 		val bestUci = linesToDraw.firstOrNull()?.moves?.firstOrNull()
-		if (bestUci != null && occ != null && white != null && ignore != null) {
-			if (!chessState.isMoveConsistentWithScreen(bestUci, settings.sideColor, occ, white, ignore)) {
-				// Never draw impossible arrows (e.g. from an empty square, wrong color, or through a blocker).
-				linesToDraw = emptyList()
-				isOutOfSync = true
-				updateBubbleState(active = isScanning, outOfSync = true)
-				statusText?.text = "Out of sync — tap W↔B, Reset, or paste FEN"
-			}
+		if (bestUci == null) {
+			linesToDraw = emptyList()
 		}
-		lastDrawnBestMove = if (settings.arrowsHidden) null else linesToDraw.firstOrNull()?.moves?.firstOrNull()
+		val visibleLines = if (settings.arrowsHidden) emptyList() else linesToDraw
+		scanner?.setDrawnArrows(
+			ArrowOverlayView.computeScreenArrows(
+				bounds = settings.boardBounds,
+				lines = visibleLines,
+				maxArrows = settings.multiLines,
+				perspective = settings.sideColor,
+			),
+		)
+		lastDrawnBestMove = visibleLines.firstOrNull()?.moves?.firstOrNull()
 		arrowOverlay?.update(
 			bounds = settings.boardBounds,
 			evalLines = linesToDraw,

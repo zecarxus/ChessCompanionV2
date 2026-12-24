@@ -50,6 +50,7 @@ class StockfishEngine(
 			var maxSeenDepth = 0;
 			var lastEmitMs = 0;
 			var lastEmitDepth = 0;
+			var searchStartMs = 0;
 
 			function formatEval(cp, mate) {
 				if (mate !== null) return "M" + mate;
@@ -85,7 +86,10 @@ class StockfishEngine(
 
 			function emitUpdate(force) {
 				var now = Date.now();
-				if (!force && now - lastEmitMs < 110 && maxSeenDepth <= lastEmitDepth) return;
+				if (!force) {
+					if (lastEmitMs === 0 && maxSeenDepth < 5 && (now - searchStartMs) < 85) return;
+					if (lastEmitMs !== 0 && (now - lastEmitMs) < 115) return;
+				}
 				var arr = Object.keys(linesMap)
 					.map(function(k) { return linesMap[k]; })
 					.sort(function(a, b) { return a.multipv - b.multipv; });
@@ -113,6 +117,7 @@ class StockfishEngine(
 				maxSeenDepth = 0;
 				lastEmitMs = 0;
 				lastEmitDepth = 0;
+				searchStartMs = Date.now();
 				currentFen = s.fen;
 				currentTurn = s.turn;
 				currentMultiPv = s.multiPv;
