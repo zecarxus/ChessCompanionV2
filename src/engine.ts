@@ -20,38 +20,35 @@ const singleEngine =
 		: null)
 const asmEngine = localAsmEngine ?? config?.threadedEnginePaths?.stockfish?.asm ?? null
 
-const path = () => {
-	const selected = document.getElementById("cc-current-engine") as HTMLSpanElement
+const desiredPath = () => {
+	const selected = document.getElementById("cc-current-engine") as HTMLSpanElement | null
 	if (selected?.textContent === "ASM") return asmEngine
 	return singleEngine
 }
 
-export let engine: Worker = null
-let maxDepth: number = null
-export const setMaxDepth = (depth: number) => (maxDepth = depth)
-let multilines: number = null
-export const setMultilines = (lines: number) => {
-	multilines = lines
-	engine?.postMessage(`setoption name MultiPV value ${multilines}`)
+export let engine: Worker | null = null
+let enginePathLoaded: string | null = null
+let workerReady = false
+let workerMultiPv = -1
+let currentSearchId = 0
+let activeSearchId = 0
+let pendingSearch: { searchId: number; fen: string; turn: "w" | "b"; multiPv: number; maxDepth: number } | null = null
+let activeCallback: (() => unknown) | null = null
+let lastEmitMs = 0
+let lastEmitDepth = 0
+let emitTimer: ReturnType<typeof setTimeout> | null = null
+
+let maxDepth: number | null = null
+export const setMaxDepth = (depth: number) => {
+	maxDepth = depth
 }
 
-export const updateEngine = () => {
-	engine?.terminate()
-	engine = null
-	const workerPath = path()
-	if (!workerPath) return
-	try {
-		engine = new Worker(workerPath)
-	} catch {
-		if (localAsmEngine && workerPath !== localAsmEngine) {
-			try {
-				engine = new Worker(localAsmEngine)
-			} catch {
-				engine = null
-			}
-		} else {
-			engine = null
-		}
+let multilines: number | null = null
+export const setMultilines = (lines: number) => {
+	multilines = lines
+	if (engine && workerReady) {
+		workerMultiPv = lines
+		engine.postMessage(`setoption name MultiPV value ${multilines}`)
 	}
 }
 
@@ -61,84 +58,110 @@ export interface Line {
 }
 
 interface Info {
-	game: Chess
+	game: Chess | null
 	depth: number
 	evaluation: string
 	lines: [Line, Line, Line, Line, Line]
 	cloud: boolean
 }
 
-const defaultLines = '[{"moves":[],"evaluation":""},{"moves":[],"evaluation":""},{"moves":[],"evaluation":""},{"moves":[],"evaluation":""},{"moves":[],"evaluation":""}]'
+const makeDefaultLines = (): [Line, Line, Line, Line, Line] => [
+	{ moves: [], evaluation: "" },
+	{ moves: [], evaluation: "" },
+	{ moves: [], evaluation: "" },
+	{ moves: [], evaluation: "" },
+	{ moves: [], evaluation: "" },
+]
 
-export const info = {
+export const info: Info = {
 	game: null,
 	depth: 0,
 	evaluation: "",
-	lines: JSON.parse(defaultLines),
+	lines: makeDefaultLines(),
 	cloud: false,
-} as Info
+}
 
 let lastMoves = -1
-let checker = null
+let checker: ReturnType<typeof setInterval> | null = null
+let moveObserver: MutationObserver | null = null
+let analysisActive = false
 
-const calcEval = (obj: { cp?: number; mate?: number }) => (!obj.mate ? `${obj.cp / 100}` : `M${obj.mate}`)
+const calcEval = (obj: { cp?: number; mate?: number }) => (obj.mate ? `M${obj.mate}` : `${(obj.cp ?? 0) / 100}`)
 
-export const startEval = async (chess: Chess, callback: () => unknown) => {
-	updateEngine()
-	loadArrows()
-
-	info.lines = JSON.parse(defaultLines)
-	info.game = chess
-	info.cloud = false
-
-	lastMoves = getMoveCount()
-	const fen = chess.fen()
-
-	if (checker) clearInterval(checker)
-	checker = setInterval(() => {
-		const curMoves = getMoveCount()
-		if (curMoves !== lastMoves) {
-			lastMoves = curMoves
-			try {
-				startEval(getChess(), callback)
-			} catch {
-				// Ignore transient empty board states
-			}
+const scheduleEmit = (force = false) => {
+	const cb = activeCallback
+	if (!cb) return
+	const now = Date.now()
+	if (force || now - lastEmitMs >= 95 || info.depth > lastEmitDepth) {
+		if (emitTimer) {
+			clearTimeout(emitTimer)
+			emitTimer = null
 		}
-	}, 250)
-
-	engine?.postMessage("uci")
-	engine?.postMessage(`setoption name MultiPV value ${multilines || 3}`)
-	engine?.postMessage("isready")
-	engine?.postMessage(`position fen ${fen}`)
-	if (maxDepth && maxDepth > 0) {
-		engine?.postMessage(`go depth ${maxDepth}`)
-	} else {
-		engine?.postMessage("go infinite")
-	}
-
-	const cloud = await cloudEval(fen, multilines || 3)
-	if (cloud && (!engine || cloud.depth <= (maxDepth === -1 || maxDepth === null ? 100 : maxDepth))) {
-		engine?.postMessage("stop")
-		engine?.terminate()
-		engine = null
-		info.cloud = true
-		info.depth = cloud.depth
-		info.evaluation = calcEval(cloud.pvs[0])
-		info.lines = cloud.pvs.map((pv) => ({
-			moves: pv.moves.split(" "),
-			evaluation: calcEval(pv),
-		})) as [Line, Line, Line, Line, Line]
-
-		callback()
+		lastEmitMs = now
+		lastEmitDepth = info.depth
+		cb()
 		return
 	}
+	if (!emitTimer) {
+		emitTimer = setTimeout(() => {
+			emitTimer = null
+			if (activeCallback && activeSearchId === currentSearchId) {
+				lastEmitMs = Date.now()
+				lastEmitDepth = info.depth
+				activeCallback()
+			}
+		}, 95)
+	}
+}
 
-	if (!engine) return
+const launchPendingSearch = () => {
+	if (!engine || !pendingSearch) return
+	const s = pendingSearch
+	pendingSearch = null
+	activeSearchId = s.searchId
+	info.depth = 0
+	info.cloud = false
+	info.lines = makeDefaultLines()
+	lastEmitMs = 0
+	lastEmitDepth = 0
 
-	engine.onmessage = (msg) => {
+	if (workerMultiPv !== s.multiPv) {
+		workerMultiPv = s.multiPv
+		engine.postMessage(`setoption name MultiPV value ${s.multiPv}`)
+	}
+	engine.postMessage(`position fen ${s.fen}`)
+	if (s.maxDepth > 0) {
+		engine.postMessage(`go depth ${s.maxDepth}`)
+	} else {
+		engine.postMessage("go infinite")
+	}
+}
+
+const attachWorkerHandlers = (w: Worker) => {
+	w.onerror = () => {
+		if (localAsmEngine && enginePathLoaded !== localAsmEngine) {
+			createWorker(localAsmEngine)
+		}
+	}
+
+	w.onmessage = (msg) => {
 		const raw = typeof msg.data === "string" ? msg.data : ""
 		if (!raw) return
+		if (raw === "uciok") {
+			w.postMessage("isready")
+			return
+		}
+		if (raw === "readyok") {
+			workerReady = true
+			if (pendingSearch) launchPendingSearch()
+			return
+		}
+		if (raw.startsWith("bestmove ")) {
+			if (activeSearchId === currentSearchId) scheduleEmit(true)
+			return
+		}
+		if (!workerReady || activeSearchId !== currentSearchId || !analysisActive) return
+
 		const data = parseUci(raw)
 		if (!data || data.command !== "info") return
 		if ("lowerbound" in data.args || "upperbound" in data.args) return
@@ -150,30 +173,161 @@ export const startEval = async (chess: Chess, callback: () => unknown) => {
 		const mateRaw = data.args["mate"]
 		if (!depth || !mvs || mvs.length === 0 || (!hasCp && mateRaw === undefined)) return
 
+		const turn = info.game?.turn() ?? "w"
 		const cp = hasCp ? parseInt(data.args["cp"]) / 100 : 0
 		const mate = mateRaw !== undefined ? parseInt(mateRaw) : null
-		const evaluation = mate === null ? (chess.turn() === "w" ? `${cp}` : `${-cp}`) : chess.turn() === "w" ? `M${mate}` : `M${-mate}`
+		const evaluation =
+			mate === null ? (turn === "w" ? `${cp}` : `${-cp}`) : turn === "w" ? `M${mate}` : `M${-mate}`
 
-		info.depth = depth
+		if (depth > info.depth) info.depth = depth
 		if (ml === 1) info.evaluation = evaluation
-		if (ml <= (multilines || 3) && info.lines[ml - 1]) {
+		const targetLines = multilines || 3
+		if (ml <= targetLines && info.lines[ml - 1]) {
 			info.lines[ml - 1].evaluation = evaluation
 			info.lines[ml - 1].moves = mvs
 		}
 
-		if (maxDepth !== -1 && maxDepth !== null && depth >= maxDepth) {
-			engine?.postMessage("stop")
-			callback()
+		if (maxDepth !== null && maxDepth > 0 && depth >= maxDepth) {
+			w.postMessage("stop")
+			scheduleEmit(true)
 			return
 		}
 
-		callback()
+		scheduleEmit(false)
+	}
+}
+
+const createWorker = (workerPath: string | null) => {
+	engine?.terminate()
+	engine = null
+	enginePathLoaded = null
+	workerReady = false
+	workerMultiPv = -1
+	if (!workerPath) return
+	try {
+		const w = new Worker(workerPath)
+		engine = w
+		enginePathLoaded = workerPath
+		attachWorkerHandlers(w)
+		w.postMessage("uci")
+	} catch {
+		if (localAsmEngine && workerPath !== localAsmEngine) {
+			createWorker(localAsmEngine)
+		}
+	}
+}
+
+export const updateEngine = () => {
+	createWorker(desiredPath())
+}
+
+const ensureWatchers = (callback: () => unknown) => {
+	const checkMoveChange = () => {
+		if (!analysisActive) return
+		const curMoves = getMoveCount()
+		if (curMoves !== lastMoves) {
+			lastMoves = curMoves
+			try {
+				startEval(getChess(), callback)
+			} catch {
+				// Ignore transient empty board states
+			}
+		}
+	}
+
+	if (checker) clearInterval(checker)
+	checker = setInterval(checkMoveChange, 350)
+
+	if (!moveObserver) {
+		moveObserver = new MutationObserver(() => checkMoveChange())
+		const root = document.querySelector("wc-simple-move-list, .move-list, vertical-move-list, wc-chess-board, chess-board") ?? document.body
+		if (root) {
+			moveObserver.observe(root, { childList: true, subtree: true })
+		}
+	}
+}
+
+const stopWatchers = () => {
+	if (checker) {
+		clearInterval(checker)
+		checker = null
+	}
+	if (moveObserver) {
+		moveObserver.disconnect()
+		moveObserver = null
+	}
+}
+
+export const startEval = async (chess: Chess, callback: () => unknown) => {
+	analysisActive = true
+	activeCallback = callback
+	try {
+		loadArrows()
+	} catch {
+		// Board may briefly re-mount on Chess.com
+	}
+
+	const searchId = ++currentSearchId
+	const targetLines = multilines || 3
+	const targetDepth = maxDepth === null ? -1 : maxDepth
+	const fen = chess.fen()
+
+	info.game = chess
+	info.cloud = false
+	lastMoves = getMoveCount()
+	ensureWatchers(callback)
+
+	// Reuse persistent worker when engine mode hasn't changed (huge speed win!).
+	const wanted = desiredPath()
+	pendingSearch = { searchId, fen, turn: chess.turn(), multiPv: targetLines, maxDepth: targetDepth }
+	if (!engine || enginePathLoaded !== wanted) {
+		createWorker(wanted)
+	} else {
+		activeSearchId = 0
+		engine.postMessage("stop")
+		engine.postMessage("isready")
+	}
+
+	// Race Lichess cloud eval in parallel — never block local Stockfish!
+	const cloud = await cloudEval(fen, targetLines)
+	if (!analysisActive || searchId !== currentSearchId) return
+
+	if (cloud && cloud.pvs.length > 0 && (targetDepth === -1 || cloud.depth <= targetDepth)) {
+		if (cloud.depth >= info.depth || !engine) {
+			activeSearchId = 0
+			pendingSearch = null
+			engine?.postMessage("stop")
+			info.cloud = true
+			info.depth = cloud.depth
+			info.evaluation = calcEval(cloud.pvs[0])
+			const nextLines = makeDefaultLines()
+			for (let i = 0; i < Math.min(5, cloud.pvs.length); i++) {
+				nextLines[i] = {
+					moves: cloud.pvs[i].moves.split(" ").filter(Boolean),
+					evaluation: calcEval(cloud.pvs[i]),
+				}
+			}
+			info.lines = nextLines
+			scheduleEmit(true)
+		}
 	}
 }
 
 export const stopEval = (callback: () => unknown) => {
-	clearInterval(checker)
-	updateEngine()
+	analysisActive = false
+	currentSearchId++
+	activeSearchId = 0
+	pendingSearch = null
+	if (emitTimer) {
+		clearTimeout(emitTimer)
+		emitTimer = null
+	}
+	stopWatchers()
+	try {
+		engine?.postMessage("stop")
+	} catch {
+		// Ignore stopped worker
+	}
 	callback()
 }
 
@@ -218,12 +372,12 @@ const parseUci = (uci: string) => {
 	const command = uci.split(" ")[0] as UciCommands
 	const args = uci.split(" ").slice(1)
 
-	const info = uciInfo[command]
-	if (!info) return null
-	if (info.length === 0) return { command, args: {} }
+	const meta = uciInfo[command]
+	if (!meta) return null
+	if (meta.length === 0) return { command, args: {} }
 	const formattedArgs: Record<string, string> = {}
 
-	if (info.includes("main")) {
+	if (meta.includes("main")) {
 		formattedArgs["main"] = args[0]
 		args.shift()
 	}
@@ -231,17 +385,15 @@ const parseUci = (uci: string) => {
 	let data = ""
 	let lastArg = ""
 	for (const arg of args) {
-		if (arg !== "main" && info.includes(arg)) {
+		if (arg !== "main" && meta.includes(arg)) {
 			if (lastArg) formattedArgs[lastArg] = data.trimEnd()
 			lastArg = arg
 			data = ""
 			continue
 		}
-
 		data += arg + " "
 	}
 
 	if (lastArg) formattedArgs[lastArg] = data.trimEnd()
-
 	return { command, args: formattedArgs }
 }

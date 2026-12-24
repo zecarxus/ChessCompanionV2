@@ -1,6 +1,6 @@
 import type { Chess } from "chess.js"
 import copy from "copy-to-clipboard"
-import { clearArrows, createArrow, hideArrows, showArrows } from "./arrows.js"
+import { areArrowsHidden, clearArrows, hideArrows, renderArrows, showArrows, type ArrowDrawItem } from "./arrows.js"
 import { getChess } from "./content.js"
 import { info, setMaxDepth, setMultilines, startEval, stopEval, updateEngine } from "./engine.js"
 import { toast } from "./util.js"
@@ -10,10 +10,13 @@ const activeColor = "#D2001A"
 
 const html = `
 <div class="cc-parent" id="cc-parent">
-	<div class="cc-dragger" id="cc-dragger"></div>
+	<div class="cc-dragger" id="cc-dragger">
+		<span class="cc-drag-label">ChessCompanion</span>
+		<button type="button" class="cc-min-btn" id="cc-minimize-button" aria-label="Minimize menu">−</button>
+	</div>
 	<div class="cc-content">
 		<h1 class="cc-title">Cheat menu <a class="cc-help" href="https://github.com/jameslinimk/chess-com-cheater" target="_blank">❓</a></h1>
-		<p class="cc-subtitle">Hide with shift+a</p>
+		<p class="cc-subtitle">Tap − or CC to minimize (keeps boxes visible)</p>
 
 		Game mode: <span id="cc-current-gamemode">Standard</span>
 		<br />
@@ -49,8 +52,9 @@ const html = `
 		<br />
 
 		Multi lines: <span id="cc-current-multiline">3</span>
-		<button class="cc-button" style="padding-left: 4px; padding-right: 4px" id="cc-ml-plus-button">+</button>
-		<button class="cc-button" style="padding-left: 7px; padding-right: 7px" id="cc-ml-minus-button">-</button>
+		<button class="cc-button" style="padding-left: 8px; padding-right: 8px" id="cc-ml-plus-button">+</button>
+		<button class="cc-button" style="padding-left: 10px; padding-right: 10px" id="cc-ml-minus-button">-</button>
+		<button class="cc-button" id="cc-toggle-boxes-button">Hide boxes</button>
 
 		<br />
 
@@ -61,7 +65,7 @@ const html = `
 
 		<br />
 
-		<button class="cc-button" style="background-color: ${inactiveColor}" id="cc-start-button">Start hack</button>
+		<button class="cc-button" style="background-color: ${inactiveColor}; width: 100%" id="cc-start-button">Start hack</button>
 
 		<br />
 		<br />
@@ -94,17 +98,56 @@ const css = `
 	display: flex;
 	flex-direction: column;
 	position: fixed;
-	top: 100px;
-	left: 50px;
-	box-shadow: 0 10px 16px 0 rgba(0, 0, 0, 0.2),0 6px 20px 0 rgba(0, 0, 0, 0.19);
+	top: 84px;
+	left: 16px;
+	box-shadow: 0 12px 24px rgba(0, 0, 0, 0.35);
+	border-radius: 10px;
+	overflow: hidden;
 	z-index: 2147483647;
-  width: 231px;
+	width: 248px;
+	max-width: calc(100vw - 16px);
+	max-height: 82vh;
 }
 
 .cc-dragger {
-	height: 20px;
-	background-color: #A59D95;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	height: 36px;
+	padding: 0 6px 0 10px;
+	background-color: #262a30;
+	color: #f3f4f6;
+	font-family: Verdana, sans-serif;
+	font-size: 12px;
+	font-weight: 600;
 	cursor: grab;
+	user-select: none;
+	touch-action: none;
+	flex-shrink: 0;
+}
+
+.cc-drag-label {
+	pointer-events: none;
+}
+
+.cc-min-btn {
+	width: 30px;
+	height: 28px;
+	border: none;
+	border-radius: 6px;
+	background: #374151;
+	color: #fff;
+	font-size: 18px;
+	line-height: 1;
+	cursor: pointer;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	padding: 0;
+}
+
+.cc-min-btn:active {
+	background: #4b5563;
 }
 
 .cc-content {
@@ -113,14 +156,15 @@ const css = `
 	padding: 10px;
 	color: black;
 	font-family: Verdana, sans-serif;
+	font-size: 13px;
+	overflow-y: auto;
+	-webkit-overflow-scrolling: touch;
 }
 
 .cc-title {
-	margin-top: 0px;
-	margin-bottom: 0px;
-	margin-right: 0px;
-	margin-left: 0px;
+	margin: 0;
 	text-align: center;
+	font-size: 17px;
 }
 
 .cc-help {
@@ -129,31 +173,30 @@ const css = `
 }
 
 .cc-subtitle {
-	margin-top: 0px;
-	margin-bottom: 10px;
-	margin-right: 0px;
-	margin-left: 0px;
+	margin: 2px 0 8px 0;
 	text-align: center;
-	font-size: 13px;
+	font-size: 11px;
+	color: #4b5563;
 }
 
 .cc-button {
 	font-family: Verdana, sans-serif;
 	background-color: #413931;
 	border: none;
+	border-radius: 5px;
 	color: white;
-	padding: 5px 12px;
+	padding: 6px 10px;
 	text-align: center;
 	text-decoration: none;
 	display: inline-block;
-	font-size: 16px;
-	margin: 4px 0px;
+	font-size: 13px;
+	margin: 3px 0;
 	cursor: pointer;
-	transition: all 0.15s ease-in-out;
+	transition: opacity 0.12s ease-in-out;
 }
 
-.cc-button:hover {
-	background-color: #A59D95 !important;
+.cc-button:active {
+	opacity: 0.78;
 }
 
 .cc-center-parent {
@@ -170,36 +213,30 @@ const css = `
 .cc-slider {
 	-webkit-appearance: none;
 	width: 100%;
-	height: 15px;
+	height: 12px;
 	margin-top: 7px;
 	border-radius: 5px;
 	background: #413931;
 	outline: none;
-	opacity: 0.7;
-	-webkit-transition: 0.2s;
-	transition: opacity 0.2s;
+	opacity: 0.85;
 }
 
 .cc-slider::-webkit-slider-thumb {
 	-webkit-appearance: none;
 	appearance: none;
-	width: 25px;
-	height: 25px;
+	width: 24px;
+	height: 24px;
 	border-radius: 50%;
-	background: black;
+	background: #10b981;
 	cursor: pointer;
 }
 
 .cc-slider::-moz-range-thumb {
-	width: 25px;
-	height: 25px;
+	width: 24px;
+	height: 24px;
 	border-radius: 50%;
-	background: black;
+	background: #10b981;
 	cursor: pointer;
-}
-
-.cc-slider:hover {
-	opacity: 1;
 }
 `
 
@@ -213,30 +250,39 @@ export const loadPopup = () => {
 	const parent = document.getElementById("cc-parent") as HTMLDivElement
 	if (localStorage.getItem("cc-popup") === "false") {
 		parent.style.display = "none"
-		toast("Hack menu is hidden. Press shift+a to show it.", "#413931")
+		toast("Menu minimized. Tap CC or press shift+a to show it.", "#413931")
 	}
 
 	const boundParent = () => {
+		if (parent.style.display === "none") return
 		const rect = parent.getBoundingClientRect()
+		const maxW = Math.max(0, window.innerWidth - rect.width)
+		const maxH = Math.max(0, window.innerHeight - rect.height)
 		if (rect.left < 0) parent.style.left = "0px"
+		else if (rect.left > maxW) parent.style.left = `${maxW}px`
 		if (rect.top < 0) parent.style.top = "0px"
-		if (rect.right > document.body.clientWidth) parent.style.left = `${Math.max(0, document.body.clientWidth - rect.width)}px`
-		if (rect.bottom > window.innerHeight) parent.style.top = `${Math.max(0, window.innerHeight - rect.height)}px`
+		else if (rect.top > maxH) parent.style.top = `${maxH}px`
 	}
 
+	// Minimize/expand the menu panel WITHOUT hiding the red/green move boxes or arrows.
 	const toggleOverlay = () => {
 		if (parent.style.display === "none") {
-			showArrows()
 			parent.style.display = "flex"
 			localStorage.setItem("cc-popup", "true")
 			boundParent()
 		} else {
-			hideArrows()
 			parent.style.display = "none"
 			localStorage.setItem("cc-popup", "false")
 		}
 	}
 	;(window as unknown as { ccToggleOverlay?: () => void }).ccToggleOverlay = toggleOverlay
+
+	const minimizeBtn = document.getElementById("cc-minimize-button") as HTMLButtonElement
+	minimizeBtn.addEventListener("click", (e) => {
+		e.stopPropagation()
+		parent.style.display = "none"
+		localStorage.setItem("cc-popup", "false")
+	})
 
 	/* ---------------------------- Hide with shift+a --------------------------- */
 	document.addEventListener("keydown", (event) => {
@@ -295,10 +341,14 @@ export const loadPopup = () => {
 		document.addEventListener("touchcancel", endDrag)
 	}
 
-	dragger.addEventListener("mousedown", (event) => startDrag(event.clientX, event.clientY))
+	dragger.addEventListener("mousedown", (event) => {
+		if (event.target === minimizeBtn) return
+		startDrag(event.clientX, event.clientY)
+	})
 	dragger.addEventListener(
 		"touchstart",
 		(event) => {
+			if (event.target === minimizeBtn) return
 			if (event.touches.length > 0) {
 				startDrag(event.touches[0].clientX, event.touches[0].clientY)
 			}
@@ -306,7 +356,7 @@ export const loadPopup = () => {
 		{ passive: true },
 	)
 	window.addEventListener("resize", () => boundParent())
-	setTimeout(() => boundParent(), 1000)
+	setTimeout(() => boundParent(), 500)
 
 	/* -------------------------------- Game mode ------------------------------- */
 	const currentGameMode = document.getElementById("cc-current-gamemode") as HTMLSpanElement
@@ -334,7 +384,50 @@ export const loadPopup = () => {
 	const whiteButton = document.getElementById("cc-white-button") as HTMLButtonElement
 	const blackButton = document.getElementById("cc-black-button") as HTMLButtonElement
 
-	const saveColor = () => localStorage.setItem("cc-popup-color", currentColor.innerText)
+	const drawCurrentArrows = () => {
+		if (!info.lines) return
+		const parse = (evaluation: string) => {
+			const e = (() => {
+				if (evaluation.startsWith("M-")) return -100
+				if (evaluation.startsWith("M")) return 100
+				return parseFloat(evaluation) || 0
+			})()
+			return currentColor.innerText === "White" ? e : -e
+		}
+
+		const bestEval = parse(info.evaluation)
+		const maxLines = Math.min(info.lines.length, parseInt(currentMultiline.innerText))
+		const items: ArrowDrawItem[] = []
+		for (let i = maxLines - 1; i >= 0; i--) {
+			const line = info.lines[i]
+			const move = line?.moves?.[0]
+			if (!move || move.length < 4) continue
+
+			const from = move.slice(0, 2)
+			const to = move.slice(2, 4)
+			const evaluation = parse(line.evaluation)
+			if (i === 0 || evaluation === bestEval) {
+				items.push({ from, to, opacity: 1, isBest: i === 0 })
+				continue
+			}
+
+			const diff = Math.abs(evaluation - bestEval)
+			const opacity = (() => {
+				if (diff > 5) return 0.06
+				if (diff > 3) return 0.14
+				if (diff > 1) return 0.34
+				if (diff > 0.5) return 0.56
+				return 0.72
+			})()
+			items.push({ from, to, opacity, isBest: false })
+		}
+		renderArrows(items)
+	}
+
+	const saveColor = () => {
+		localStorage.setItem("cc-popup-color", currentColor.innerText)
+		drawCurrentArrows()
+	}
 	whiteButton.addEventListener("click", () => {
 		currentColor.innerText = "White"
 		saveColor()
@@ -371,10 +464,12 @@ export const loadPopup = () => {
 
 	const plusButton = document.getElementById("cc-ml-plus-button") as HTMLButtonElement
 	const minusButton = document.getElementById("cc-ml-minus-button") as HTMLButtonElement
+	const toggleBoxesButton = document.getElementById("cc-toggle-boxes-button") as HTMLButtonElement
 
 	const saveML = () => {
 		localStorage.setItem("cc-popup-multilines", currentMultiline.innerText)
 		setMultilines(parseInt(currentMultiline.innerText))
+		drawCurrentArrows()
 	}
 	setMultilines(parseInt(currentMultiline.innerText))
 	plusButton.addEventListener("click", () => {
@@ -387,6 +482,15 @@ export const loadPopup = () => {
 		currentMultiline.innerText = `${Math.max(current - 1, 1)}`
 		saveML()
 	})
+	toggleBoxesButton.addEventListener("click", () => {
+		if (areArrowsHidden()) {
+			showArrows()
+			toggleBoxesButton.innerText = "Hide boxes"
+		} else {
+			hideArrows()
+			toggleBoxesButton.innerText = "Show boxes"
+		}
+	})
 
 	/* -------------------------------- Max depth ------------------------------- */
 	const currentMaxDepth = document.getElementById("cc-current-max-depth") as HTMLSpanElement
@@ -397,7 +501,7 @@ export const loadPopup = () => {
 	if (currentMaxDepth.innerText === "∞") maxDepthSlider.value = "31"
 	else maxDepthSlider.value = currentMaxDepth.innerText
 
-	let saveMaxDepthDelay: number
+	let saveMaxDepthDelay: ReturnType<typeof setTimeout> | null = null
 
 	const saveMaxDepth = (delay = true) => {
 		if (saveMaxDepthDelay) clearTimeout(saveMaxDepthDelay)
@@ -441,45 +545,7 @@ export const loadPopup = () => {
 				currentBM.innerText = info?.lines[0]?.moves?.[0] ?? "N/A"
 				currentEval.innerText = info.evaluation
 				currentDepth.innerText = info.cloud ? `${info.depth} (cloud)` : `${info.depth}`
-
-				clearArrows()
-
-				const parse = (evaluation: string) => {
-					const e = (() => {
-						if (evaluation.startsWith("M")) return 100
-						if (evaluation.startsWith("M-")) return -100
-						return parseFloat(evaluation)
-					})()
-					return currentColor.innerText === "White" ? e : -e
-				}
-
-				const bestEval = parse(info.evaluation)
-				const maxLines = Math.min(info.lines.length, parseInt(currentMultiline.innerText))
-				for (let i = maxLines - 1; i >= 0; i--) {
-					const line = info.lines?.[i]
-					const move = line?.moves?.[0]
-					if (!move) continue
-
-					const from = move.slice(0, 2)
-					const to = move.slice(2, 4)
-
-					const evaluation = parse(line.evaluation)
-					if (i === 0 || evaluation === bestEval) {
-						createArrow(from, to, 1, i === 0)
-						continue
-					}
-
-					const diff = Math.abs(evaluation - bestEval)
-					const opacity = (() => {
-						if (diff > 5) return 0.05
-						if (diff > 3) return 0.1
-						if (diff > 1) return 0.3
-						if (diff > 0.5) return 0.6
-						return 0.7
-					})()
-
-					createArrow(from, to, opacity)
-				}
+				drawCurrentArrows()
 			})
 			return
 		}
@@ -520,17 +586,17 @@ export const loadPopup = () => {
 
 	fenButton.addEventListener("click", () => {
 		if (!gameExists()) return
-		copyText(info.game.fen(), "FEN")
+		copyText(info.game!.fen(), "FEN")
 	})
 	pgnButton.addEventListener("click", () => {
 		if (!gameExists()) return
-		copyText(info.game.pgn(), "PGN")
+		copyText(info.game!.pgn(), "PGN")
 	})
 
 	/* ----------------------------- Lichess button ----------------------------- */
 	const lichessButton = document.getElementById("cc-lichess-button") as HTMLButtonElement
 	lichessButton.addEventListener("click", () => {
 		if (!gameExists()) return
-		window.open(`https://lichess.org/analysis/standard/${info.game.fen().replaceAll(" ", "_")}`, "_blank")
+		window.open(`https://lichess.org/analysis/standard/${info.game!.fen().replaceAll(" ", "_")}`, "_blank")
 	})
 }

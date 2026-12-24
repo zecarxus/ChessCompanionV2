@@ -113,7 +113,10 @@ class ChessWebViewActivity : AppCompatActivity() {
 			),
 		)
 
-		// Floating controls: PC/Mobile layout toggle + CC menu toggle (replaces Shift+A)
+		val density = resources.displayMetrics.density
+		fun dp(v: Float) = (v * density).toInt()
+
+		// Floating controls: PC/Mobile layout toggle + CC menu minimize/expand toggle (keeps red/green boxes visible!)
 		val controls = LinearLayout(this).apply {
 			orientation = LinearLayout.HORIZONTAL
 			gravity = Gravity.CENTER_VERTICAL
@@ -124,8 +127,12 @@ class ChessWebViewActivity : AppCompatActivity() {
 			textSize = 12f
 			gravity = Gravity.CENTER
 			setTextColor(Color.WHITE)
-			setBackgroundColor(Color.argb(230, 38, 42, 48))
-			setPadding(24, 24, 24, 24)
+			background = android.graphics.drawable.GradientDrawable().apply {
+				shape = android.graphics.drawable.GradientDrawable.OVAL
+				setColor(Color.argb(235, 38, 42, 48))
+				setStroke(dp(1.2f), Color.argb(120, 255, 255, 255))
+			}
+			elevation = dp(4f).toFloat()
 			setOnClickListener {
 				desktopMode = !desktopMode
 				text = if (desktopMode) "Mob" else "PC"
@@ -143,9 +150,13 @@ class ChessWebViewActivity : AppCompatActivity() {
 			textSize = 13f
 			gravity = Gravity.CENTER
 			setTextColor(Color.rgb(11, 13, 16))
-			setBackgroundColor(Color.rgb(16, 185, 129))
-			setPadding(26, 24, 26, 24)
-			alpha = 0.94f
+			background = android.graphics.drawable.GradientDrawable().apply {
+				shape = android.graphics.drawable.GradientDrawable.OVAL
+				setColor(Color.rgb(16, 185, 129))
+				setStroke(dp(1.5f), Color.argb(140, 0, 0, 0))
+			}
+			elevation = dp(5f).toFloat()
+			alpha = 0.96f
 			setOnClickListener {
 				webView.evaluateJavascript("if (window.ccToggleOverlay) window.ccToggleOverlay();", null)
 			}
@@ -153,16 +164,16 @@ class ChessWebViewActivity : AppCompatActivity() {
 
 		controls.addView(
 			pcBtn,
-			LinearLayout.LayoutParams(104, 104).apply { rightMargin = 16 },
+			LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { rightMargin = dp(8f) },
 		)
-		controls.addView(toggleBtn, LinearLayout.LayoutParams(108, 108))
+		controls.addView(toggleBtn, LinearLayout.LayoutParams(dp(46f), dp(46f)))
 
 		val btnParams = FrameLayout.LayoutParams(
 			FrameLayout.LayoutParams.WRAP_CONTENT,
 			FrameLayout.LayoutParams.WRAP_CONTENT,
 		).apply {
 			gravity = Gravity.BOTTOM or Gravity.END
-			setMargins(0, 0, 24, 32)
+			setMargins(0, 0, dp(12f), dp(18f))
 		}
 		root.addView(controls, btnParams)
 

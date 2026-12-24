@@ -139,10 +139,16 @@ class OverlayService : Service() {
 		}
 
 		val notification = buildNotification()
-		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-			startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-		} else {
-			startForeground(NOTIFICATION_ID, notification)
+		try {
+			if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+				startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+			} else {
+				startForeground(NOTIFICATION_ID, notification)
+			}
+		} catch (e: Exception) {
+			Toast.makeText(this, "Overlay notification failed: ${e.message}", Toast.LENGTH_LONG).show()
+			stopSelf()
+			return START_NOT_STICKY
 		}
 
 		val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
@@ -154,11 +160,21 @@ class OverlayService : Service() {
 		}
 
 		if (mediaProjection == null && resultCode == Activity.RESULT_OK && resultData != null) {
-			val projMgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-			mediaProjection = projMgr.getMediaProjection(resultCode, resultData)
+			try {
+				val projMgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+				mediaProjection = projMgr.getMediaProjection(resultCode, resultData)
+			} catch (e: Exception) {
+				Toast.makeText(this, "Screen capture unavailable: ${e.message}", Toast.LENGTH_LONG).show()
+			}
 		}
 
-		setupOverlays()
+		try {
+			setupOverlays()
+		} catch (e: Exception) {
+			Toast.makeText(this, "Could not show overlay: ${e.message}", Toast.LENGTH_LONG).show()
+			stopSelf()
+			return START_NOT_STICKY
+		}
 		return START_STICKY
 	}
 
@@ -296,14 +312,15 @@ class OverlayService : Service() {
 		windowManager.addView(arrowOverlay, arrowParams)
 
 		// 2. Draggable circular floating toggle bubble
-		val bubbleSize = dp(48f)
+		val bubbleSize = dp(50f)
 		val bubble = TextView(this).apply {
 			text = "CC"
-			textSize = 13f
+			textSize = 13.5f
 			gravity = Gravity.CENTER
 			setTextColor(Color.WHITE)
 			background = circleBg(Color.rgb(46, 51, 58))
-			alpha = 0.94f
+			alpha = 0.96f
+			elevation = dp(6f).toFloat()
 		}
 		bubbleParams = WindowManager.LayoutParams(
 			bubbleSize,
@@ -314,16 +331,14 @@ class OverlayService : Service() {
 		).apply {
 			gravity = Gravity.TOP or Gravity.START
 			x = dp(12f)
-			y = dp(110f)
+			y = dp(120f)
 		}
 		attachDragAndClick(bubble, bubbleParams) { togglePanel() }
 		bubbleView = bubble
 		windowManager.addView(bubble, bubbleParams)
 
-		// 3. Draggable expandable control panel preserving all original features
+		// 3. Draggable expandable control panel (initialize panelParams BEFORE buildControlPanel!)
 		val panelWidth = (metrics.widthPixels * 0.88f).toInt().coerceAtMost(dp(340f))
-		panelView = buildControlPanel()
-		panelView?.visibility = View.GONE
 		panelParams = WindowManager.LayoutParams(
 			panelWidth,
 			WindowManager.LayoutParams.WRAP_CONTENT,
@@ -333,8 +348,11 @@ class OverlayService : Service() {
 		).apply {
 			gravity = Gravity.TOP or Gravity.START
 			x = ((metrics.widthPixels - panelWidth) / 2).coerceAtLeast(0)
-			y = dp(72f)
+			y = dp(76f)
 		}
+		panelView = buildControlPanel()
+		// Start visible so the user immediately sees the floating panel, Minimize, Calibrate & Start controls.
+		panelView?.visibility = View.VISIBLE
 		windowManager.addView(panelView, panelParams)
 
 		// 4. Background screen scanner wired to validated ChessState & auto-start on board detection
@@ -530,9 +548,9 @@ class OverlayService : Service() {
 		// Multi lines stepper + Overlay toggle
 		multiLineText = label("Multi lines: ${settings.multiLines}")
 		root.addView(multiLineText)
-		hideArrowsBtn = smallButton(if (settings.arrowsHidden) "Show" else "Hide Overlay") {
+		hideArrowsBtn = smallButton(if (settings.arrowsHidden) "Show Boxes" else "Hide Boxes") {
 			settings.arrowsHidden = !settings.arrowsHidden
-			hideArrowsBtn?.text = if (settings.arrowsHidden) "Show" else "Hide Overlay"
+			hideArrowsBtn?.text = if (settings.arrowsHidden) "Show Boxes" else "Hide Boxes"
 			savePrefs()
 			redrawArrows()
 		}
@@ -851,7 +869,13 @@ class OverlayService : Service() {
 					params.x = startX + dx
 					params.y = startY + dy
 					val targetView = if (view === bubbleView) bubbleView else panelView
-					targetView?.let { windowManager.updateViewLayout(it, params) }
+					targetView?.let {
+						try {
+							windowManager.updateViewLayout(it, params)
+						} catch (_: Exception) {
+							// Ignore if view was removed during teardown
+						}
+					}
 					true
 				}
 				MotionEvent.ACTION_UP -> {
