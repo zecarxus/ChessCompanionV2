@@ -78,11 +78,33 @@ class MainActivity : AppCompatActivity() {
 		container.addView(
 			modeCard(
 				heading = "1. Chess.com WebView Overlay (Recommended)",
-				body = "Exact 1:1 port of the PC extension. Reads Chess.com DOM directly, injects Stockfish + Lichess cloud eval arrows, draggable touch menu, Copy FEN/PGN, Open in Lichess. No special permissions required.",
+				body = "Exact 1:1 port of the PC extension. Reads Chess.com DOM directly, injects Stockfish + Lichess cloud eval arrows, draggable touch menu, Copy FEN/PGN, Open in Lichess.",
 				buttonText = "Open Chess.com Overlay",
 				accent = true,
 			) {
-				startActivity(Intent(this, ChessWebViewActivity::class.java))
+				openSite("https://www.chess.com/play/computer")
+			},
+		)
+
+		container.addView(
+			modeCard(
+				heading = "2. Lichess.org WebView Overlay",
+				body = "Direct Chessground (cg-board) DOM reading inside the same rock-solid WebView overlay with auto-fallback to ASM Stockfish + Lichess cloud eval.",
+				buttonText = "Open Lichess.org Overlay",
+				accent = false,
+			) {
+				openSite("https://lichess.org")
+			},
+		)
+
+		container.addView(
+			modeCard(
+				heading = "3. ChessPoint.org WebView Overlay",
+				body = "Opens ChessPoint.org with universal DOM board detection (Chessground, data-square, react-chessboard, shadow DOM & same-origin iframes). If a match uses a canvas board, use Screen Overlay below.",
+				buttonText = "Open ChessPoint.org Overlay",
+				accent = false,
+			) {
+				openSite("https://chesspoint.org")
 			},
 		)
 
@@ -90,7 +112,7 @@ class MainActivity : AppCompatActivity() {
 
 		container.addView(
 			modeCard(
-				heading = "3. System Screen Overlay (Any Native Chess App)",
+				heading = "5. System Screen Overlay (Any Native Chess App)",
 				body = "Draws floating click-through arrows over native chess apps using MediaProjection + SYSTEM_ALERT_WINDOW. Includes 8x8 board calibration, stability lock, and quick W<->B turn flip.",
 				buttonText = "Start Screen Overlay",
 				accent = false,
@@ -179,7 +201,7 @@ class MainActivity : AppCompatActivity() {
 				},
 			)
 			addView(
-				quickChip("ChessKid", "https://www.chesskid.com"),
+				quickChip("ChessPoint", "https://chesspoint.org"),
 				LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
 					rightMargin = dp(6f)
 				},
@@ -206,14 +228,14 @@ class MainActivity : AppCompatActivity() {
 
 			addView(
 				TextView(context).apply {
-					text = "2. Any Chess Website Link (WebView Overlay)"
+					text = "4. Any Chess Website Link (WebView Overlay)"
 					textSize = 16f
 					setTextColor(Color.WHITE)
 				},
 			)
 			addView(
 				TextView(context).apply {
-					text = "Opens any chess link inside the same WebView overlay with a built-in URL switcher. Direct DOM board reading works on Chess.com and Lichess/Chessground sites; other custom-canvas sites may need Screen Overlay mode."
+					text = "Paste any http/https chess link. Universal DOM reading supports Chess.com, Lichess/Chessground, react-chessboard, chessboard.js, shadow DOM & same-origin iframes."
 					textSize = 13f
 					setTextColor(Color.rgb(156, 163, 175))
 					setPadding(0, dp(5f), 0, dp(10f))
@@ -246,6 +268,13 @@ class MainActivity : AppCompatActivity() {
 				},
 			)
 		}
+	}
+
+	private fun openSite(url: String) {
+		val intent = Intent(this, ChessWebViewActivity::class.java).apply {
+			putExtra(ChessWebViewActivity.EXTRA_START_URL, url)
+		}
+		startActivity(intent)
 	}
 
 	private fun startOverlayFlow() {

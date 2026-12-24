@@ -243,19 +243,54 @@ class ChessWebViewActivity : AppCompatActivity() {
 
 	private fun showUrlDialog() {
 		val density = resources.displayMetrics.density
-		val pad = (18f * density).toInt()
+		val pad = (16f * density).toInt()
+		val container = LinearLayout(this).apply {
+			orientation = LinearLayout.VERTICAL
+			setPadding(pad, pad / 2, pad, pad / 4)
+		}
 		val input = EditText(this).apply {
 			inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
 			isSingleLine = true
-			hint = "https://lichess.org or any chess link"
+			hint = "https://lichess.org or https://chesspoint.org"
 			setText(webView.url ?: DEFAULT_URL)
 			setSelection(text.length)
-			setPadding(pad, pad / 2, pad, pad / 2)
 		}
+		val presetsRow = LinearLayout(this).apply {
+			orientation = LinearLayout.HORIZONTAL
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.MATCH_PARENT,
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+			).apply {
+				bottomMargin = (8f * density).toInt()
+			}
+		}
+		val presets = listOf(
+			"Chess.com" to "https://www.chess.com/play/computer",
+			"Lichess" to "https://lichess.org",
+			"ChessPoint" to "https://chesspoint.org",
+		)
+		for ((label, targetUrl) in presets) {
+			val btn = android.widget.Button(this).apply {
+				text = label
+				isAllCaps = false
+				textSize = 11.5f
+				setOnClickListener {
+					input.setText(targetUrl)
+					input.setSelection(targetUrl.length)
+				}
+			}
+			presetsRow.addView(
+				btn,
+				LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+			)
+		}
+		container.addView(presetsRow)
+		container.addView(input)
+
 		AlertDialog.Builder(this)
 			.setTitle("Open Chess Website")
-			.setMessage("Direct DOM reading works on Chess.com and Lichess/Chessground sites. Other custom sites may need Screen Overlay mode.")
-			.setView(input)
+			.setMessage("Supports Chess.com, Lichess, ChessPoint, and universal DOM chessboards. Canvas-only sites need Screen Overlay mode.")
+			.setView(container)
 			.setPositiveButton("Go") { _, _ ->
 				val target = normalizeUrl(input.text?.toString())
 				if (target == null) {

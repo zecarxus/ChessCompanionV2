@@ -257,15 +257,18 @@ class ChessState {
 		ignoreMask: BooleanArray,
 	): Boolean {
 		var checked = 0
+		var mismatches = 0
 		for (i in 0 until 64) {
 			if (i < ignoreMask.size && ignoreMask[i]) continue
 			checked++
 			val r = i / 8
 			val expOcc = r in 0..1 || r in 6..7
-			if (occ[i] != expOcc) return false
-			if (expOcc && isWhite[i] != (r >= 6)) return false
+			if (occ[i] != expOcc || (expOcc && isWhite[i] != (r >= 6))) {
+				mismatches++
+				if (mismatches > 2) return false
+			}
 		}
-		return checked >= 58
+		return checked >= 52
 	}
 
 	private fun restoreTemp(fen: String, histSize: Int) {

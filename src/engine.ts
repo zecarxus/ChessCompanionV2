@@ -1,6 +1,6 @@
 import type { Chess } from "chess.js"
-import { clearArrows, loadArrows } from "./arrows.js"
-import { getBoardKey, getChess } from "./content.js"
+import { clearArrows, isArrowsAttached, loadArrows } from "./arrows.js"
+import { getActiveBoardElement, getBoardKey, getChess } from "./content.js"
 import { cloudEval } from "./lichess.js"
 import type { Config } from "./types.js"
 import { colorLog } from "./util.js"
@@ -160,6 +160,7 @@ const attachWorkerHandlers = (w: Worker) => {
 			return
 		}
 		if (raw === "readyok") {
+			clearWorkerInitTimer()
 			workerReady = true
 			if (pendingSearch) launchPendingSearch()
 			return
@@ -205,7 +206,17 @@ const attachWorkerHandlers = (w: Worker) => {
 	}
 }
 
+let workerInitTimer: ReturnType<typeof setTimeout> | null = null
+
+const clearWorkerInitTimer = () => {
+	if (workerInitTimer) {
+		clearTimeout(workerInitTimer)
+		workerInitTimer = null
+	}
+}
+
 const createWorker = (workerPath: string | null) => {
+	clearWorkerInitTimer()
 	engine?.terminate()
 	engine = null
 	enginePathLoaded = null
@@ -218,6 +229,15 @@ const createWorker = (workerPath: string | null) => {
 		enginePathLoaded = workerPath
 		attachWorkerHandlers(w)
 		w.postMessage("uci")
+		// On strict-CSP sites (e.g. Lichess), WASM workers may silently fail without firing onerror.
+		// Auto-fallback to ASM Stockfish if the worker does not respond within 4 seconds.
+		if (localAsmEngine && workerPath !== localAsmEngine) {
+			workerInitTimer = setTimeout(() => {
+				if (!workerReady && engine === w) {
+					createWorker(localAsmEngine)
+				}
+			}, 4000)
+		}
 	} catch {
 		if (localAsmEngine && workerPath !== localAsmEngine) {
 			createWorker(localAsmEngine)
@@ -232,6 +252,15 @@ export const updateEngine = () => {
 const ensureWatchers = (callback: () => unknown) => {
 	const checkBoardChange = () => {
 		if (!analysisActive) return
+		const activeBoard = getActiveBoardElement()
+		if (activeBoard && !isArrowsAttached(activeBoard)) {
+			try {
+				loadArrows(activeBoard)
+				lastBoardKey = ""
+			} catch {
+				// Ignore transient board remount
+			}
+		}
 		const curKey = getBoardKey()
 		if (curKey && curKey !== lastBoardKey) {
 			lastBoardKey = curKey
@@ -281,9 +310,9 @@ export const startEval = async (chess: Chess, callback: () => unknown) => {
 	analysisActive = true
 	activeCallback = callback
 	try {
-		loadArrows()
+		loadArrows(getActiveBoardElement())
 	} catch {
-		// Board may briefly re-mount on Chess.com
+		// Board may briefly re-mount between games
 	}
 
 	const searchId = ++currentSearchId

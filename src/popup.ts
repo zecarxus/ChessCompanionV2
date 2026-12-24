@@ -540,7 +540,7 @@ export const loadPopup = () => {
 			try {
 				chess = getChess()
 			} catch {
-				toast("You must be in a game (with at least 1 move) to start the hack")
+				toast("No readable board found yet. Open an active game, or use Screen Overlay for canvas boards.")
 				return
 			}
 
@@ -576,7 +576,7 @@ export const loadPopup = () => {
 			try {
 				info.game = getChess()
 			} catch {
-				toast("You must be in a game (with at least 1 move) to use this feature.")
+				toast("No readable board found yet. Open an active game first.")
 				return false
 			}
 		}

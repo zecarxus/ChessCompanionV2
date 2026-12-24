@@ -3,15 +3,111 @@ import { engine } from "./engine.js"
 import { loadPopup } from "./popup.js"
 import { checkVersion } from "./version.js"
 
-const queryMoveNodes = () => {
-	const desktop = document.querySelectorAll("div[data-ply]:not(.time-white):not(.time-black)")
-	if (desktop.length > 0) return desktop
-	return document.querySelectorAll(
-		".move-list [data-ply]:not(.time-white):not(.time-black), wc-simple-move-list [data-ply]:not(.time-white):not(.time-black), [data-ply].node:not(.time-white):not(.time-black), span.node-highlight-content, .move-text-component",
-	)
+const getAllRoots = (): (Document | ShadowRoot)[] => {
+	const roots: (Document | ShadowRoot)[] = [document]
+	const seen = new Set<Document | ShadowRoot>([document])
+
+	for (let i = 0; i < roots.length && roots.length < 32; i++) {
+		const root = roots[i]
+		let elements: NodeListOf<Element>
+		try {
+			elements = root.querySelectorAll("*")
+		} catch {
+			continue
+		}
+		for (const el of Array.from(elements)) {
+			if (el.id === "cc-parent") continue
+			if (el.shadowRoot && !seen.has(el.shadowRoot)) {
+				seen.add(el.shadowRoot)
+				roots.push(el.shadowRoot)
+			}
+			if (el.tagName === "IFRAME") {
+				try {
+					const doc = (el as HTMLIFrameElement).contentDocument
+					if (doc && !seen.has(doc)) {
+						seen.add(doc)
+						roots.push(doc)
+					}
+				} catch {
+					// Cross-origin iframe — inaccessible
+				}
+			}
+		}
+	}
+	return roots
 }
 
-export const getMoveCount = () => queryMoveNodes().length
+const isVisibleBoard = (el: Element): boolean => {
+	const r = el.getBoundingClientRect()
+	return r.width >= 100 && r.height >= 100
+}
+
+const pickLargestVisible = (candidates: Element[]): HTMLElement | null => {
+	let best: HTMLElement | null = null
+	let bestArea = 0
+	for (const el of candidates) {
+		if (!isVisibleBoard(el)) continue
+		const r = el.getBoundingClientRect()
+		const area = r.width * r.height
+		if (area > bestArea) {
+			bestArea = area
+			best = el as HTMLElement
+		}
+	}
+	return best
+}
+
+const queryMoveNodes = (): Element[] => {
+	const roots = getAllRoots()
+	for (const root of roots) {
+		const desktop = root.querySelectorAll("div[data-ply]:not(.time-white):not(.time-black)")
+		if (desktop.length > 0) return Array.from(desktop)
+	}
+	const fallbackSelectors = [
+		".move-list [data-ply]:not(.time-white):not(.time-black)",
+		"wc-simple-move-list [data-ply]:not(.time-white):not(.time-black)",
+		"[data-ply].node:not(.time-white):not(.time-black)",
+		"span.node-highlight-content",
+		".move-text-component",
+	].join(", ")
+	for (const root of roots) {
+		const nodes = root.querySelectorAll(fallbackSelectors)
+		if (nodes.length > 0) return Array.from(nodes)
+	}
+	return []
+}
+
+const countGenericMoves = (): number => {
+	const roots = getAllRoots()
+	const selectors = [
+		"l4x kwdb",
+		"rm6 kwdb",
+		".tview2 move",
+		".moves kwdb",
+		".moves .move:not(.move-number)",
+		"[data-move]:not([data-move=''])",
+	]
+	for (const root of roots) {
+		for (const sel of selectors) {
+			const nodes = root.querySelectorAll(sel)
+			if (nodes.length > 0) {
+				let count = 0
+				for (const n of Array.from(nodes)) {
+					const t = (n.textContent ?? "").replace(/\s+/g, "").trim()
+					if (t && !/^\d+\.+$/.test(t) && t !== "...") count++
+				}
+				if (count > 0) return count
+			}
+		}
+	}
+	return 0
+}
+
+export const getMoveCount = () => {
+	const chessComMoves = queryMoveNodes().length
+	if (chessComMoves > 0) return chessComMoves
+	return countGenericMoves()
+}
 
 const ROLE_TO_CHAR: Record<string, string> = {
 	pawn: "p",
@@ -20,6 +116,93 @@ const ROLE_TO_CHAR: Record<string, string> = {
 	rook: "r",
 	queen: "q",
 	king: "k",
+}
+
+const UNICODE_PIECE_MAP: Record<string, string> = {
+	"♔": "wk",
+	"♕": "wq",
+	"♖": "wr",
+	"♗": "wb",
+	"♘": "wn",
+	"♙": "wp",
+	"♚": "bk",
+	"♛": "bq",
+	"♜": "br",
+	"♝": "bb",
+	"♞": "bn",
+	"♟": "bp",
+}
+
+const sqNameToNumeric = (sq: string): string | null => {
+	const clean = sq.trim().toLowerCase()
+	if (!/^[a-h][1-8]$/.test(clean)) return null
+	const file = clean.charCodeAt(0) - 96
+	return `${file}${clean[1]}`
+}
+
+const parsePieceToken = (raw: string): string | null => {
+	const s = raw.trim()
+	if (!s) return null
+	if (UNICODE_PIECE_MAP[s]) return UNICODE_PIECE_MAP[s]
+
+	// Exact compact codes: wP, bK, wp, bn
+	const exact = s.match(/^(?:piece[-_])?([wb])([pnbrqk])$/i)
+	if (exact) return `${exact[1].toLowerCase()}${exact[2].toLowerCase()}`
+
+	// Filenames / class names: /pieces/wQ.svg, white_knight, black-bishop, cb-wp
+	const codeMatch = s.match(/(?:^|[^a-z])([wb])([PNBRQK])(?:[^a-z]|$)/)
+	if (codeMatch) return `${codeMatch[1].toLowerCase()}${codeMatch[2].toLowerCase()}`
+
+	const lower = s.toLowerCase()
+	const color = lower.includes("white") ? "w" : lower.includes("black") ? "b" : null
+	if (color) {
+		for (const [role, ch] of Object.entries(ROLE_TO_CHAR)) {
+			if (lower.includes(role)) return `${color}${ch}`
+		}
+	}
+	return null
+}
+
+const extractPieceFromSquareEl = (sqEl: Element): string | null => {
+	const directAttr = sqEl.getAttribute("data-piece")
+	if (directAttr) {
+		const parsed = parsePieceToken(directAttr)
+		if (parsed) return parsed
+	}
+
+	const pieceChild = sqEl.querySelector("[data-piece]")
+	if (pieceChild) {
+		const parsed = parsePieceToken(pieceChild.getAttribute("data-piece") ?? "")
+		if (parsed) return parsed
+	}
+
+	const imgs = sqEl.querySelectorAll("img")
+	for (const img of Array.from(imgs)) {
+		const alt = parsePieceToken(img.getAttribute("alt") ?? "")
+		if (alt) return alt
+		const src = parsePieceToken(img.getAttribute("src") ?? "")
+		if (src) return src
+		const cls = parsePieceToken(img.className?.toString?.() ?? "")
+		if (cls) return cls
+	}
+
+	const candidates = sqEl.querySelectorAll("[class], svg, piece")
+	for (const el of Array.from(candidates)) {
+		const cls = el.getAttribute("class") ?? ""
+		const parsed = parsePieceToken(cls)
+		if (parsed) return parsed
+		const aria = parsePieceToken(el.getAttribute("aria-label") ?? "")
+		if (aria) return aria
+		const title = parsePieceToken(el.getAttribute("data-testid") ?? "")
+		if (title) return title
+	}
+
+	const text = (sqEl.textContent ?? "").trim()
+	if (text.length === 1 && UNICODE_PIECE_MAP[text]) {
+		return UNICODE_PIECE_MAP[text]
+	}
+
+	return null
 }
 
 const getCgSquareFromEl = (el: Element, board: Element): string | null => {
@@ -33,16 +216,137 @@ const getCgSquareFromEl = (el: Element, board: Element): string | null => {
 	const cy = er.top + er.height / 2 - rect.top
 	const visCol = Math.max(0, Math.min(7, Math.floor(cx / cellW)))
 	const visRow = Math.max(0, Math.min(7, Math.floor(cy / cellH)))
-	const flipped = !!board.closest(".orientation-black")
+	const flipped = !!(
+		board.closest(".orientation-black") ||
+		board.classList.contains("orientation-black") ||
+		board.getAttribute("data-orientation") === "black"
+	)
 	const file = flipped ? 8 - visCol : visCol + 1
 	const rank = flipped ? visRow + 1 : 8 - visRow
 	return `${file}${rank}`
 }
 
-const getLichessPieceMap = (): Record<string, string> => {
+const findSquareNodesBoard = (): { board: HTMLElement; squares: { el: Element; sq: string }[] } | null => {
+	const roots = getAllRoots()
+	const sqSelector = "[data-square], [data-squareid], [data-sq], [data-coord]"
+	let bestBoard: HTMLElement | null = null
+	let bestSquares: { el: Element; sq: string }[] = []
+	let bestArea = 0
+
+	for (const root of roots) {
+		const nodes = root.querySelectorAll(sqSelector)
+		if (nodes.length < 32) continue
+
+		// Group square elements by their closest common 64-square container
+		const buckets = new Map<HTMLElement, { el: Element; sq: string }[]>()
+		for (const node of Array.from(nodes)) {
+			const raw =
+				node.getAttribute("data-square") ??
+				node.getAttribute("data-squareid") ??
+				node.getAttribute("data-sq") ??
+				node.getAttribute("data-coord") ??
+				""
+			const numSq = sqNameToNumeric(raw)
+			if (!numSq) continue
+
+			// Climb up to find an ancestor representing the 8x8 board (width ~= height and contains many squares)
+			let p = node.parentElement
+			let boardCandidate: HTMLElement | null = null
+			for (let depth = 0; depth < 4 && p; depth++) {
+				const r = p.getBoundingClientRect()
+				if (r.width >= 100 && r.height >= 100 && Math.abs(r.width - r.height) < r.width * 0.35) {
+					boardCandidate = p
+					break
+				}
+				p = p.parentElement
+			}
+			const target = boardCandidate ?? node.parentElement
+			if (!target) continue
+			let list = buckets.get(target)
+			if (!list) {
+				list = []
+				buckets.set(target, list)
+			}
+			list.push({ el: node, sq: numSq })
+		}
+
+		for (const [container, sqList] of buckets.entries()) {
+			if (sqList.length < 56 || !isVisibleBoard(container)) continue
+			const r = container.getBoundingClientRect()
+			const area = r.width * r.height
+			if (area > bestArea) {
+				bestArea = area
+				bestBoard = container
+				bestSquares = sqList
+			}
+		}
+	}
+
+	return bestBoard ? { board: bestBoard, squares: bestSquares } : null
+}
+
+const findActiveBoardInfo = ():
+	| { kind: "chesscom"; board: HTMLElement; root: Document | ShadowRoot }
+	| { kind: "chessground"; board: HTMLElement; root: Document | ShadowRoot }
+	| { kind: "datasquare"; board: HTMLElement; squares: { el: Element; sq: string }[] }
+	| null => {
+	const roots = getAllRoots()
+
+	// 1. Chess.com (highest priority — exact 1:1 behavior preserved!)
+	for (const root of roots) {
+		const boards = Array.from(root.querySelectorAll("wc-chess-board, chess-board"))
+		const best = pickLargestVisible(boards)
+		if (best) return { kind: "chesscom", board: best, root }
+	}
+	// Fallback if board is briefly zero-sized while mounting
+	for (const root of roots) {
+		const fallback = root.querySelector("wc-chess-board, chess-board") as HTMLElement | null
+		if (fallback) return { kind: "chesscom", board: fallback, root }
+	}
+
+	// 2. Lichess / Chessground (cg-board — pick largest visible board so mini previews never hijack)
+	const cgCandidates: { board: HTMLElement; root: Document | ShadowRoot; area: number }[] = []
+	for (const root of roots) {
+		for (const el of Array.from(root.querySelectorAll("cg-board"))) {
+			if (!isVisibleBoard(el)) continue
+			const r = el.getBoundingClientRect()
+			cgCandidates.push({ board: el as HTMLElement, root, area: r.width * r.height })
+		}
+	}
+	if (cgCandidates.length > 0) {
+		cgCandidates.sort((a, b) => b.area - a.area)
+		return { kind: "chessground", board: cgCandidates[0].board, root: cgCandidates[0].root }
+	}
+
+	// 3. react-chessboard / chessboard.js / chessboard-element / generic [data-square] boards
+	const ds = findSquareNodesBoard()
+	if (ds) return { kind: "datasquare", board: ds.board, squares: ds.squares }
+
+	return null
+}
+
+export const getActiveBoardElement = (): HTMLElement | null => findActiveBoardInfo()?.board ?? null
+
+const getChessComPieceMap = (scope: Document | ShadowRoot | Element): Record<string, string> => {
 	const map: Record<string, string> = {}
-	const board = document.querySelector("cg-board")
-	if (!board) return map
+	const nodes = scope.querySelectorAll(".piece")
+	for (const el of Array.from(nodes)) {
+		let sq: string | null = null
+		let pc: string | null = null
+		for (const cls of Array.from(el.classList)) {
+			if (cls.startsWith("square-") && cls.length === 9) {
+				sq = cls.slice(7)
+			} else if (cls.length === 2 && (cls[0] === "w" || cls[0] === "b")) {
+				pc = cls
+			}
+		}
+		if (sq && pc) map[sq] = pc
+	}
+	return map
+}
+
+const getLichessPieceMap = (board: Element): Record<string, string> => {
+	const map: Record<string, string> = {}
 	const pieces = board.querySelectorAll("piece")
 	for (const el of Array.from(pieces)) {
 		if (el.classList.contains("ghost") || el.classList.contains("dragging")) continue
@@ -62,49 +366,79 @@ const getLichessPieceMap = (): Record<string, string> => {
 	return map
 }
 
-const getPieceMap = (): Record<string, string> => {
+const getDataSquarePieceMap = (squares: { el: Element; sq: string }[]): Record<string, string> => {
 	const map: Record<string, string> = {}
-	const nodes = document.querySelectorAll(".piece")
-	for (const el of Array.from(nodes)) {
-		let sq: string | null = null
-		let pc: string | null = null
-		for (const cls of Array.from(el.classList)) {
-			if (cls.startsWith("square-") && cls.length === 9) {
-				sq = cls.slice(7)
-			} else if (cls.length === 2 && (cls[0] === "w" || cls[0] === "b")) {
-				pc = cls
-			}
-		}
-		if (sq && pc) map[sq] = pc
+	for (const { el, sq } of squares) {
+		const pc = extractPieceFromSquareEl(el)
+		if (pc) map[sq] = pc
 	}
-	if (Object.keys(map).length > 0) return map
-	// Fallback: Lichess / Chessground DOM (cg-board)
-	return getLichessPieceMap()
+	return map
+}
+
+const getPieceMap = (): Record<string, string> => {
+	const info = findActiveBoardInfo()
+	if (info?.kind === "chesscom") {
+		const map = getChessComPieceMap(info.board)
+		if (Object.keys(map).length > 0) return map
+		return getChessComPieceMap(info.root)
+	}
+	if (info?.kind === "chessground") {
+		return getLichessPieceMap(info.board)
+	}
+	if (info?.kind === "datasquare") {
+		return getDataSquarePieceMap(info.squares)
+	}
+	// Ultimate fallback: scan document for Chess.com .piece classes
+	return getChessComPieceMap(document)
 }
 
 const inferTurnFromHighlights = (pieceMap: Record<string, string>): "w" | "b" | null => {
-	const highlights = document.querySelectorAll("wc-chess-board .highlight, chess-board .highlight, .highlight")
-	for (const el of Array.from(highlights)) {
-		for (const cls of Array.from(el.classList)) {
-			if (cls.startsWith("square-") && cls.length === 9) {
-				const sq = cls.slice(7)
+	const info = findActiveBoardInfo()
+
+	if (!info || info.kind === "chesscom") {
+		const scope = info?.board ?? document
+		const highlights = scope.querySelectorAll(".highlight")
+		for (const el of Array.from(highlights)) {
+			for (const cls of Array.from(el.classList)) {
+				if (cls.startsWith("square-") && cls.length === 9) {
+					const sq = cls.slice(7)
+					const pc = pieceMap[sq]
+					if (pc && pc[0] === "w") return "b"
+					if (pc && pc[0] === "b") return "w"
+				}
+			}
+		}
+		return null
+	}
+
+	if (info.kind === "chessground") {
+		const lastMoves = info.board.querySelectorAll("square.last-move")
+		for (const el of Array.from(lastMoves)) {
+			const sq = getCgSquareFromEl(el, info.board)
+			const pc = sq ? pieceMap[sq] : null
+			if (pc && pc[0] === "w") return "b"
+			if (pc && pc[0] === "b") return "w"
+		}
+		return null
+	}
+
+	if (info.kind === "datasquare") {
+		const hlPattern = /(last[-_]?move|lastmove|previous[-_]?move|moved|highlight|square[-_]last)/i
+		for (const { el, sq } of info.squares) {
+			const cls = el.getAttribute("class") ?? ""
+			const isHl =
+				hlPattern.test(cls) ||
+				el.getAttribute("data-last-move") === "true" ||
+				el.getAttribute("data-highlight") === "true" ||
+				!!el.querySelector(".last-move, .highlight")
+			if (isHl) {
 				const pc = pieceMap[sq]
 				if (pc && pc[0] === "w") return "b"
 				if (pc && pc[0] === "b") return "w"
 			}
 		}
 	}
-	// Lichess / Chessground last-move highlights
-	const cgBoard = document.querySelector("cg-board")
-	if (cgBoard) {
-		const lastMoves = cgBoard.querySelectorAll("square.last-move")
-		for (const el of Array.from(lastMoves)) {
-			const sq = getCgSquareFromEl(el, cgBoard)
-			const pc = sq ? pieceMap[sq] : null
-			if (pc && pc[0] === "w") return "b"
-			if (pc && pc[0] === "b") return "w"
-		}
-	}
+
 	return null
 }
 
@@ -123,7 +457,7 @@ const inferCastlingFlags = (pieceMap: Record<string, string>): string => {
 
 /**
  * Returns a fast, rock-solid fingerprint of the current board position so move detection
- * works even when Chess.com hides or restructures the move list on mobile WebView.
+ * works even when sites hide or restructure the move list on mobile WebView.
  */
 export const getBoardKey = (): string => {
 	const pieceMap = getPieceMap()
@@ -165,7 +499,7 @@ export const getFen = () => {
 const getMoves = () => {
 	const moves: string[] = []
 	const moveDivs = queryMoveNodes()
-	for (const moveDiv of Array.from(moveDivs)) {
+	for (const moveDiv of moveDivs) {
 		const piece = moveDiv.children[0]?.getAttribute("data-figurine") ?? ""
 		const mv = (moveDiv.textContent ?? "").replace(/\s+/g, "").trim()
 		if (!mv || /^\d+\.+$/.test(mv)) continue

@@ -164,6 +164,8 @@ class ScreenBoardScanner(
 		scanning = false
 		workerHandler?.removeCallbacks(scanRunnable)
 		lastSentSignature = ""
+		pendingSignature = ""
+		pendingStableCount = 0
 		boardVisible = false
 		missingFrames = 0
 	}
@@ -259,6 +261,8 @@ class ScreenBoardScanner(
 
 			if (activeBounds == null) {
 				lastSentSignature = ""
+				pendingSignature = ""
+				pendingStableCount = 0
 				if (boardVisible) {
 					missingFrames++
 					if (missingFrames >= 5) {
