@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>ChessCompanion</title>
+		<meta name="description" content="Runs Stockfish / Lichess cloud evaluation with move arrows and evaluation details over a chess board." />
+		<meta property="og:title" content="ChessCompanion" />
+		<meta property="og:description" content="Runs Stockfish / Lichess cloud evaluation with move arrows and evaluation details over a chess board." />
+		<style>
+			* {
+				box-sizing: border-box;
+			}
+			body {
+				margin: 0;
+				min-height: 100vh;
+				background: #302e2b;
+				color: #e6e3de;
+				font-family: Verdana, sans-serif;
+				display: flex;
+				align-items: center;
+				justify-content: center;
+				padding: 24px;
+			}
+			.workspace {
+				display: flex;
+				gap: 24px;
+				align-items: flex-start;
+				justify-content: center;
+				flex-wrap: wrap;
+				max-width: 1040px;
+				width: 100%;
+				padding-left: 240px;
+			}
+			@media (max-width: 960px) {
+				.workspace {
+					padding-left: 0;
+				}
+			}
+			.board-wrap {
+				display: flex;
+				flex-direction: column;
+				gap: 10px;
+				align-items: center;
+			}
+			chess-board {
+				position: relative;
+				display: block;
+				width: min(72vw, 512px);
+				height: min(72vw, 512px);
+				border-radius: 4px;
+				overflow: hidden;
+				box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+				user-select: none;
+				background:
+					conic-gradient(
+						#779556 90deg,
+						#ebecd0 90deg 180deg,
+						#779556 180deg 270deg,
+						#ebecd0 270deg
+					)
+					0 0 / 25% 25%;
+			}
+			chess-board > svg {
+				position: absolute;
+				inset: 0;
+				width: 100%;
+				height: 100%;
+				pointer-events: none;
+				z-index: 10;
+			}
+			.piece {
+				position: absolute;
+				width: 12.5%;
+				height: 12.5%;
+				display: flex;
+				align-items: center;
+				justify-content: center;
+				font-size: clamp(24px, 5.2vw, 46px);
+				line-height: 1;
+				z-index: 5;
+			}
+			.piece.w {
+				color: #ffffff;
+				text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85), 0 0 1px #000;
+			}
+			.piece.b {
+				color: #1c1917;
+				text-shadow: 0 1px 2px rgba(255, 255, 255, 0.25);
+			}
+			.controls {
+				display: flex;
+				gap: 8px;
+				flex-wrap: wrap;
+				justify-content: center;
+			}
+			.controls button {
+				background: #413931;
+				color: #fff;
+				border: none;
+				padding: 6px 12px;
+				cursor: pointer;
+				font-family: Verdana, sans-serif;
+				font-size: 13px;
+				border-radius: 3px;
+			}
+			.controls button:hover {
+				background: #5b5147;
+			}
+			.controls button:disabled {
+				opacity: 0.45;
+				cursor: default;
+			}
+			.sidebar {
+				width: 240px;
+				background: #262522;
+				border-radius: 4px;
+				padding: 14px;
+				box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+			}
+			.sidebar h2 {
+				margin: 0 0 10px 0;
+				font-size: 15px;
+				color: #f5f2eb;
+			}
+			.moves {
+				display: grid;
+				grid-template-columns: 32px 1fr 1fr;
+				gap: 6px 8px;
+				font-size: 14px;
+				align-items: center;
+			}
+			.move-num {
+				color: #9b958b;
+			}
+			.move-cell {
+				padding: 3px 6px;
+				border-radius: 3px;
+				cursor: pointer;
+			}
+			.move-cell:hover {
+				background: #383530;
+			}
+			.move-cell.active {
+				background: #4a453e;
+				color: #fff;
+				font-weight: bold;
+			}
+			.note {
+				margin-top: 14px;
+				font-size: 12px;
+				line-height: 1.4;
+				color: #a9a49c;
+			}
+		</style>
+	</head>
+	<body>
+		<div class="workspace">
+			<div class="board-wrap">
+				<chess-board id="board" aria-label="Chess board"></chess-board>
+				<div class="controls">
+					<button id="btn-reset" type="button">Reset</button>
+					<button id="btn-prev" type="button">Prev</button>
+					<button id="btn-next" type="button">Next</button>
+					<button id="btn-flip" type="button">Flip board</button>
+				</div>
+			</div>
+			<aside class="sidebar">
+				<h2>Move list</h2>
+				<div class="moves" id="moves"></div>
+				<p class="note">
+					This browser host renders the original extension popup and overlays its evaluation arrows on the board using Lichess cloud eval.
+				</p>
+			</aside>
+		</div>
+
+		<script>
+			// Minimal chrome.runtime shim for standalone browser preview
+			window.chrome = {
+				runtime: {
+					getURL: (p) => "/" + String(p || "").replace(/^\/+/, ""),
+					sendMessage: (msg, cb) => {
+						if (!msg || msg.id !== "fetchData" || typeof msg.url !== "string") {
+							cb?.({ error: "Unsupported message", response: null })
+							return
+						}
+						try {
+							const parsed = new URL(msg.url)
+							if (parsed.hostname === "lichess.org" && parsed.pathname === "/api/cloud-eval") {
+								const fen = parsed.searchParams.get("fen") || ""
+								const multiPv = parsed.searchParams.get("multiPv") || "3"
+								fetch(`/api/cloud-eval?fen=${encodeURIComponent(fen)}&multiPv=${encodeURIComponent(multiPv)}`)
+									.then((r) => r.json())
+									.then((response) => cb?.({ error: null, response }))
+									.catch((error) => cb?.({ error, response: null }))
+								return
+							}
+							if (parsed.pathname.endsWith("/manifest.json")) {
+								fetch("/manifest.json")
+									.then((r) => r.json())
+									.then((response) => cb?.({ error: null, response }))
+									.catch((error) => cb?.({ error, response: null }))
+								return
+							}
+							cb?.({ error: "Blocked external URL", response: null })
+						} catch (error) {
+							cb?.({ error, response: null })
+						}
+					},
+				},
+			}
+
+			// Classic Ruy Lopez positions exposing chess.com-compatible DOM (.piece.square-XY & div[data-ply])
+			const samplePlies = [
+				{ san: "e4", figurine: "", text: "e4" },
+				{ san: "e5", figurine: "", text: "e5" },
+				{ san: "Nf3", figurine: "N", text: "f3" },
+				{ san: "Nc6", figurine: "N", text: "c6" },
+				{ san: "Bb5", figurine: "B", text: "b5" },
+				{ san: "a6", figurine: "", text: "a6" },
+				{ san: "Ba4", figurine: "B", text: "a4" },
+				{ san: "Nf6", figurine: "N", text: "f6" },
+				{ san: "O-O", figurine: "", text: "O-O" },
+				{ san: "Be7", figurine: "B", text: "e7" },
+			]
+
+			const boardStates = [
+				"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",
+				"rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR",
+				"rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR",
+				"rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R",
+				"r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R",
+				"r1bqkbnr/pppp1ppp/2n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R",
+				"r1bqkbnr/1ppp1ppp/p1n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R",
+				"r1bqkbnr/1ppp1ppp/p1n5/4p3/B3P3/5N2/PPPP1PPP/RNBQK2R",
+				"r1bqkb1r/1ppp1ppp/p1n2n2/4p3/B3P3/5N2/PPPP1PPP/RNBQK2R",
+				"r1bqkb1r/1ppp1ppp/p1n2n2/4p3/B3P3/5N2/PPPP1PPP/RNBQ1RK1",
+				"r1bqk2r/1pppbppp/p1n2n2/4p3/B3P3/5N2/PPPP1PPP/RNBQ1RK1",
+			]
+
+			const glyph = {
+				wk: "♔", wq: "♕", wr: "♖", wb: "♗", wn: "♘", wp: "♙",
+				bk: "♚", bq: "♛", br: "♜", bb: "♝", bn: "♞", bp: "♟",
+			}
+
+			let currentPly = 6
+			let flipped = false
+
+			const boardEl = document.getElementById("board")
+			const movesEl = document.getElementById("moves")
+			const btnReset = document.getElementById("btn-reset")
+			const btnPrev = document.getElementById("btn-prev")
+			const btnNext = document.getElementById("btn-next")
+			const btnFlip = document.getElementById("btn-flip")
+
+			function renderBoard() {
+				const existingSvg = boardEl.querySelector("svg")
+				boardEl.querySelectorAll(".piece").forEach((el) => el.remove())
+
+				const rows = boardStates[currentPly].split("/")
+				for (let r = 0; r < 8; r++) {
+					let file = 1
+					const rank = 8 - r
+					for (const ch of rows[r]) {
+						if (/[1-8]/.test(ch)) {
+							file += Number(ch)
+							continue
+						}
+						const color = ch === ch.toUpperCase() ? "w" : "b"
+						const type = ch.toLowerCase()
+						const code = color + type
+
+						const el = document.createElement("div")
+						el.className = `piece ${code} ${color} square-${file}${rank}`
+						el.textContent = glyph[code]
+
+						const leftPct = flipped ? (8 - file) * 12.5 : (file - 1) * 12.5
+						const topPct = flipped ? (rank - 1) * 12.5 : (8 - rank) * 12.5
+						el.style.left = `${leftPct}%`
+						el.style.top = `${topPct}%`
+
+						if (existingSvg) boardEl.insertBefore(el, existingSvg)
+						else boardEl.appendChild(el)
+						file++
+					}
+				}
+			}
+
+			function renderMoves() {
+				movesEl.innerHTML = ""
+				for (let i = 0; i < currentPly; i += 2) {
+					const num = document.createElement("div")
+					num.className = "move-num"
+					num.textContent = `${Math.floor(i / 2) + 1}.`
+					movesEl.appendChild(num)
+
+					for (let offset = 0; offset < 2; offset++) {
+						const idx = i + offset
+						if (idx >= currentPly) {
+							movesEl.appendChild(document.createElement("div"))
+							continue
+						}
+						const mv = samplePlies[idx]
+						const cell = document.createElement("div")
+						cell.className = `move-cell${idx === currentPly - 1 ? " active" : ""}`
+						cell.setAttribute("data-ply", String(idx + 1))
+						if (mv.figurine) {
+							const fig = document.createElement("span")
+							fig.setAttribute("data-figurine", mv.figurine)
+							cell.appendChild(fig)
+						}
+						cell.appendChild(document.createTextNode(mv.text))
+						cell.addEventListener("click", () => {
+							currentPly = idx + 1
+							renderAll()
+						})
+						movesEl.appendChild(cell)
+					}
+				}
+			}
+
+			function renderAll() {
+				renderBoard()
+				renderMoves()
+				btnPrev.disabled = currentPly <= 1
+				btnReset.disabled = currentPly === 1
+				btnNext.disabled = currentPly >= samplePlies.length
+			}
+
+			btnReset.addEventListener("click", () => {
+				currentPly = 1
+				renderAll()
+			})
+			btnPrev.addEventListener("click", () => {
+				if (currentPly > 1) {
+					currentPly--
+					renderAll()
+				}
+			})
+			btnNext.addEventListener("click", () => {
+				if (currentPly < samplePlies.length) {
+					currentPly++
+					renderAll()
+				}
+			})
+			btnFlip.addEventListener("click", () => {
+				flipped = !flipped
+				renderBoard()
+			})
+
+			renderAll()
+		</script>
+		<script src="/content.bundle.min.js"></script>
+	</body>
+</html>

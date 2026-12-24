@@ -1,0 +1,15 @@
+{
+	"compilerOptions": {
+		"target": "ESNext",
+		"lib": ["ESNext", "DOM"],
+		"types": ["chrome"],
+		"module": "ESNext",
+		"moduleResolution": "node",
+		"skipLibCheck": true,
+		"outDir": "temp",
+		"allowSyntheticDefaultImports": true,
+		"resolveJsonModule": true
+	},
+	"include": ["src/*.ts", "src/*.d.ts"],
+	"exclude": ["node_modules", "dist", "dist-ext", "temp", "src/mobile"]
+}
