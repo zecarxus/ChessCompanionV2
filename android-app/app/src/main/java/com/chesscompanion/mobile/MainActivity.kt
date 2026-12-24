@@ -100,7 +100,7 @@ class MainActivity : AppCompatActivity() {
 		container.addView(
 			modeCard(
 				heading = "3. ChessPoint.org WebView Overlay",
-				body = "Opens ChessPoint.org with universal DOM board detection (Chessground, data-square, react-chessboard, shadow DOM & same-origin iframes). If a match uses a canvas board, use Screen Overlay below.",
+				body = "Opens ChessPoint.org with native Canvas + Move Timeline detection and both-sides arrows directly inside the browser (plus DOM board support). Screen Overlay below remains available for external native apps.",
 				buttonText = "Open ChessPoint.org Overlay",
 				accent = false,
 			) {

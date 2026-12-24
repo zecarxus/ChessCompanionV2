@@ -303,18 +303,18 @@ class ChessState {
 		var bestTriple: List<Pair<String, String>>? = null
 		var bestScore = Int.MAX_VALUE
 
-		for (m1 in moves1.take(14)) {
+		for (m1 in moves1.take(24)) {
 			if (!applyMove(m1.first, m1.second)) continue
 			val fen1 = toFen()
 			val hist1 = history.size
 			val moves2 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
-			for (m2 in moves2.take(14)) {
+			for (m2 in moves2.take(24)) {
 				if (!applyMove(m2.first, m2.second)) continue
 				val fen2 = toFen()
 				val hist2 = history.size
 				val turn3White = turn == 'w'
 				val moves3 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
-				for (m3 in moves3.take(14)) {
+				for (m3 in moves3.take(24)) {
 					if (!isDestColorValid(m3.second, turn3White, occ, isWhite, ignoreMask)) continue
 					if (!applyMove(m3.first, m3.second)) continue
 					val o = countOccMismatch(occ, ignoreMask)
@@ -345,6 +345,7 @@ class ChessState {
 		val savedFen = toFen()
 		val savedHist = history.size
 		val t1White = turn == 'w'
+		var fallbackMatch: List<Pair<String, String>>? = null
 		val moves1 = generateLegalMoves()
 		for (m1 in moves1) {
 			if (!isDestColorValid(m1.second, t1White, occ, isWhite, ignoreMask)) continue
@@ -352,7 +353,8 @@ class ChessState {
 			val c = countColorMismatch(occ, isWhite, ignoreMask)
 			val o = countOccMismatch(occ, ignoreMask)
 			restoreTemp(savedFen, savedHist)
-			if (o == 0 && c <= 1) return listOf(m1)
+			if (o == 0 && c == 0) return listOf(m1)
+			if (o == 0 && c == 1 && fallbackMatch == null) fallbackMatch = listOf(m1)
 		}
 		val mismatched = collectMismatchedSquares(occ, isWhite, ignoreMask)
 		val t2White = !t1White
@@ -366,14 +368,15 @@ class ChessState {
 				val c = countColorMismatch(occ, isWhite, ignoreMask)
 				val o = countOccMismatch(occ, ignoreMask)
 				restoreTemp(fen1, hist1)
-				if (o == 0 && c <= 1) {
+				if (o == 0 && c == 0) {
 					restoreTemp(savedFen, savedHist)
 					return listOf(m1, m2)
 				}
+				if (o == 0 && c == 1 && fallbackMatch == null) fallbackMatch = listOf(m1, m2)
 			}
 			restoreTemp(savedFen, savedHist)
 		}
-		return null
+		return fallbackMatch
 	}
 
 	/**

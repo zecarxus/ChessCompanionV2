@@ -101,8 +101,8 @@ class StockfishEngine(
 			function emitUpdate(force) {
 				var now = Date.now();
 				if (!force) {
-					if (lastEmitMs === 0 && maxSeenDepth < 5 && (now - searchStartMs) < 85) return;
-					if (lastEmitMs !== 0 && (now - lastEmitMs) < 115) return;
+					if (lastEmitMs === 0 && maxSeenDepth < 2 && (now - searchStartMs) < 25) return;
+					if (lastEmitMs !== 0 && (now - lastEmitMs) < 105) return;
 				}
 				var arr = Object.keys(linesMap)
 					.map(function(k) { return linesMap[k]; })

@@ -151,14 +151,14 @@ const scheduleEmit = (force = false) => {
 	if (!cb) return
 	const now = Date.now()
 	if (!force) {
-		if (lastEmitMs === 0 && info.depth < 5 && now - searchStartMs < 85) {
+		if (lastEmitMs === 0 && info.depth < 2 && now - searchStartMs < 25) {
 			if (!emitTimer) {
 				emitTimer = setTimeout(() => {
 					emitTimer = null
 					if (activeCallback && analysisActive && !info.waitingForOpponent) {
 						scheduleEmit(true)
 					}
-				}, 85)
+				}, 25)
 			}
 			return
 		}
@@ -463,10 +463,11 @@ const ensureWatchers = (callback: () => unknown) => {
 			}
 			if (relevant) triggerFastCheck()
 		})
-		// Observe class, style (Chessground/React transform moves), and data-piece across the DOM.
+		// Observe DOM children, text updates (Move Timeline pills), class, style, and data-piece.
 		moveObserver.observe(document.body, {
 			childList: true,
 			subtree: true,
+			characterData: true,
 			attributes: true,
 			attributeFilter: ["class", "style", "data-piece"],
 		})

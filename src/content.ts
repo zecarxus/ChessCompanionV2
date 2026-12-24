@@ -120,7 +120,13 @@ const countGenericMoves = (): number => {
 export const getMoveCount = () => {
 	const chessComMoves = queryMoveNodes().length
 	if (chessComMoves > 0) return chessComMoves
-	return countGenericMoves()
+	const generic = countGenericMoves()
+	if (generic > 0) return generic
+	const info = findActiveBoardInfo()
+	if (info?.kind === "canvas_notation") {
+		return getCanvasNotationState(info.root)?.moveCount ?? 0
+	}
+	return 0
 }
 
 const ROLE_TO_CHAR: Record<string, string> = {
@@ -391,10 +397,420 @@ const findSquareNodesBoard = (): { board: HTMLElement; squares: { el: Element; s
 	return bestBoard ? { board: bestBoard, squares: bestSquares } : null
 }
 
+interface CanvasNotationCache {
+	rawSig: string
+	moves: string[]
+	checkpoints: { num: number; isBlack: boolean; fen: string; san: string }[]
+	fen: string
+	moveCount: number
+}
+let canvasNotationCache: CanvasNotationCache | null = null
+
+const findVisibleSquareCanvas = (): { canvas: HTMLCanvasElement; root: Document | ShadowRoot } | null => {
+	const roots = getAllRoots()
+	let best: { canvas: HTMLCanvasElement; root: Document | ShadowRoot; area: number } | null = null
+	for (const root of roots) {
+		for (const el of Array.from(root.querySelectorAll("canvas"))) {
+			const r = el.getBoundingClientRect()
+			if (r.width < 180 || r.height < 180) continue
+			const maxDim = Math.max(r.width, r.height)
+			if (Math.abs(r.width - r.height) > maxDim * 0.25) continue
+			const area = r.width * r.height
+			if (!best || area > best.area) {
+				best = { canvas: el as HTMLCanvasElement, root, area }
+			}
+		}
+	}
+	return best ? { canvas: best.canvas, root: best.root } : null
+}
+
+const FIGURINE_ASCII: Record<string, string> = {
+	"♔": "K",
+	"♕": "Q",
+	"♖": "R",
+	"♗": "B",
+	"♘": "N",
+	"♙": "",
+	"♚": "K",
+	"♛": "Q",
+	"♜": "R",
+	"♝": "B",
+	"♞": "N",
+	"♟": "",
+}
+
+const normalizeSanToken = (raw: string): string => {
+	let s = raw.trim().replace(/[!?‼⁇]+$/g, "")
+	for (const [uni, ch] of Object.entries(FIGURINE_ASCII)) {
+		if (s.includes(uni)) s = s.replaceAll(uni, ch)
+	}
+	if (/^0-0-0([+#])?$/i.test(s) || /^o-o-o([+#])?$/i.test(s)) {
+		return s.replace(/^[0o]-[0o]-[0o]/i, "O-O-O")
+	}
+	if (/^0-0([+#])?$/i.test(s) || /^o-o([+#])?$/i.test(s)) {
+		return s.replace(/^[0o]-[0o]/i, "O-O")
+	}
+	return s
+}
+
+const SAN_TOKEN_RE = /^([KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?|O-O(?:-O)?)[+#]?$/
+
+const collectSpacedMoveText = (container: Element): string => {
+	const chunks: string[] = []
+	const walk = (node: Node) => {
+		if (node instanceof Element) {
+			if (node.id === "cc-parent") return
+			// Keep tiny multi-span tokens intact unless children contain separate move numbers
+			const children = Array.from(node.children)
+			if (children.length === 0) {
+				const t = (node.textContent ?? "").replace(/\s+/g, " ").trim()
+				if (t) chunks.push(t)
+				return
+			}
+			for (const child of Array.from(node.childNodes)) {
+				walk(child)
+			}
+			return
+		}
+		if (node.nodeType === Node.TEXT_NODE) {
+			const t = (node.textContent ?? "").replace(/\s+/g, " ").trim()
+			if (t) chunks.push(t)
+		}
+	}
+	walk(container)
+	const joined = chunks.join(" ")
+	// Separate accidentally glued pills like "bxc67.", "e8=Q+9.", or "O-O9." -> "bxc6 7."
+	return joined.replace(/([a-h][1-8][+#]?|(?:O-O(?:-O)?|0-0(?:-0)?|[QRBN])[+#]?)(\d+\.)/gi, "$1 $2")
+}
+
+interface ParsedMovePair {
+	num: number
+	sans: string[]
+}
+
+const extractSequentialPairs = (rawText: string): ParsedMovePair[] => {
+	const cleaned = rawText
+		.replace(/\b(1-0|0-1|1\/2-1\/2|\*)\b/g, " ")
+		.replace(/(\d+)\.(?=[KQRBNO0a-h♔♕♖♗♘♙♚♛♜♝♞♟])/gi, "$1. ")
+	const rawTokens = cleaned.split(/\s+/).filter(Boolean)
+	const tokens: string[] = []
+	for (const tok of rawTokens) {
+		const norm = normalizeSanToken(tok)
+		if (/^\d+\./.test(tok) || SAN_TOKEN_RE.test(norm)) {
+			tokens.push(tok)
+			continue
+		}
+		const expanded = tok
+			.replace(/((?:O-O(?:-O)?|0-0(?:-0)?|=[QRBN])[+#]?|[+#])(?=[KQRBNO0a-h♔♕♖♗♘♙♚♛♜♝♞♟])/gi, "$1 ")
+			.replace(/([a-h][1-8])(?=(?:O-O|0-0|[KQRBN♔♕♖♗♘♙♚♛♜♝♞♟]|[a-h](?:x|[1-8])))/g, "$1 ")
+			.split(/\s+/)
+			.filter(Boolean)
+		tokens.push(...expanded)
+	}
+
+	let bestRun: ParsedMovePair[] = []
+	let curRun: ParsedMovePair[] = []
+	let curPair: ParsedMovePair | null = null
+
+	const flushRun = () => {
+		if (curPair && curPair.sans.length > 0) curRun.push(curPair)
+		curPair = null
+		if (curRun.length > bestRun.length) bestRun = curRun
+		curRun = []
+	}
+
+	for (const rawTok of tokens) {
+		const numMatch = rawTok.match(/^(\d+)\.\.?\.?$/)
+		if (numMatch) {
+			const n = parseInt(numMatch[1], 10)
+			if (n >= 1 && n <= 400) {
+				// Keep the same move pair on notations like "1. e4 1... e5"
+				if (rawTok.endsWith("...") && curPair && curPair.num === n && curPair.sans.length === 1) {
+					continue
+				}
+				if (curPair && curPair.sans.length > 0) curRun.push(curPair)
+				if (curRun.length > 0 && n !== curRun[curRun.length - 1].num + 1) {
+					if (curRun.length > bestRun.length) bestRun = curRun
+					curRun = []
+				}
+				curPair = { num: n, sans: [] }
+				continue
+			}
+		}
+		if (!curPair) continue
+		const san = normalizeSanToken(rawTok)
+		if (SAN_TOKEN_RE.test(san) && curPair.sans.length < 2) {
+			curPair.sans.push(san)
+		} else if (curPair.sans.length > 0 && !/^(Move|Timeline|\.\.\.)$/i.test(rawTok)) {
+			if (curPair.sans.length >= 2) {
+				flushRun()
+			}
+		}
+	}
+	if (curPair && curPair.sans.length > 0) curRun.push(curPair)
+	if (curRun.length > bestRun.length) bestRun = curRun
+	return bestRun
+}
+
+const findCanvasNotationPairs = (scopeRoot: Document | ShadowRoot): { pairs: ParsedMovePair[]; hasGameUi: boolean } => {
+	const roots = [scopeRoot, ...getAllRoots().filter((r) => r !== scopeRoot)]
+	let bestPairs: ParsedMovePair[] = []
+	let hasGameUi = false
+
+	for (const root of roots) {
+		// 1. Direct selector match for common move timelines / notation cards
+		const directSelectors = [
+			"[class*='timeline' i]",
+			"[class*='move-list' i]",
+			"[class*='movelist' i]",
+			"[class*='notation' i]",
+			"[class*='pgn' i]",
+			".moves",
+		].join(", ")
+		for (const el of Array.from(root.querySelectorAll(directSelectors))) {
+			if (el.closest("#cc-parent")) continue
+			const txt = collectSpacedMoveText(el)
+			const pairs = extractSequentialPairs(txt)
+			if (pairs.length > bestPairs.length) bestPairs = pairs
+		}
+
+		// 2. Scan for headings/buttons like "Move Timeline" or "Resign" (handles obfuscated Tailwind class names like ChessPoint)
+		for (const el of Array.from(root.querySelectorAll("h1, h2, h3, h4, p, span, div, button"))) {
+			if (el.closest("#cc-parent") || el.children.length > 2) continue
+			const t = (el.textContent ?? "").trim()
+			if (/^move\s*(?:timeline|history)\b/i.test(t)) {
+				hasGameUi = true
+				let box: Element | null = el.parentElement
+				for (let up = 0; up < 4 && box && box.tagName !== "BODY" && !box.querySelector("canvas"); up++) {
+					const cardText = collectSpacedMoveText(box)
+					const pairs = extractSequentialPairs(cardText)
+					if (pairs.length > bestPairs.length) bestPairs = pairs
+					box = box.parentElement
+				}
+			} else if (/^resign$/i.test(t) || /^offer\s*draw$/i.test(t)) {
+				hasGameUi = true
+			}
+		}
+
+		// 3. Fallback: scan individual move pill elements ("6. Nxc6 bxc6", "18. g4") anywhere outside CC UI
+		if (bestPairs.length === 0) {
+			const matchedEls: Element[] = []
+			const pillTexts: string[] = []
+			for (const el of Array.from(root.querySelectorAll("button, span, div, li, p"))) {
+				if (el.closest("#cc-parent") || el.children.length > 3) continue
+				if (matchedEls.some((parent) => parent.contains(el))) continue
+				const t = (el.textContent ?? "").replace(/\s+/g, " ").trim()
+				if (t.length >= 4 && t.length <= 28 && /^\d+\.\s*[A-Za-z0-9+=#-]+(?:\s+[A-Za-z0-9+=#-]+)?$/.test(t)) {
+					matchedEls.push(el)
+					pillTexts.push(t)
+				}
+			}
+			if (pillTexts.length > 0) {
+				const pairs = extractSequentialPairs(pillTexts.join(" "))
+				if (pairs.length > bestPairs.length) bestPairs = pairs
+			}
+		}
+	}
+
+	return { pairs: bestPairs, hasGameUi }
+}
+
+const getCanvasNotationState = (scopeRoot: Document | ShadowRoot): CanvasNotationCache | null => {
+	const { pairs, hasGameUi } = findCanvasNotationPairs(scopeRoot)
+	if (pairs.length === 0) {
+		if (!hasGameUi) return null
+		const startFen = new Chess().fen()
+		canvasNotationCache = { rawSig: "START", moves: [], checkpoints: [], fen: startFen, moveCount: 0 }
+		return canvasNotationCache
+	}
+
+	const rawSig = pairs.map((p) => `${p.num}:${p.sans.join(",")}`).join("|")
+	if (canvasNotationCache && canvasNotationCache.rawSig === rawSig) {
+		return canvasNotationCache
+	}
+
+	// Case A: Full history from move 1
+	if (pairs[0].num === 1) {
+		const chess = new Chess()
+		const moves: string[] = []
+		const checkpoints: { num: number; isBlack: boolean; fen: string; san: string }[] = []
+		outer: for (const pair of pairs) {
+			for (let idx = 0; idx < pair.sans.length; idx++) {
+				const san = pair.sans[idx]
+				try {
+					const mv = chess.move(san)
+					moves.push(mv.san)
+					checkpoints.push({ num: pair.num, isBlack: idx === 1, fen: chess.fen(), san: mv.san })
+				} catch {
+					// Stop gracefully on malformed tail token without discarding earlier moves
+					break outer
+				}
+			}
+		}
+		canvasNotationCache = {
+			rawSig,
+			moves,
+			checkpoints,
+			fen: chess.fen(),
+			moveCount: moves.length,
+		}
+		return canvasNotationCache
+	}
+
+	// Case B: Scrolled/virtualized notation starting at move N > 1 — resume from cached memory checkpoint
+	if (canvasNotationCache && canvasNotationCache.checkpoints.length > 0) {
+		const firstNum = pairs[0].num
+		const anchorIdx = canvasNotationCache.checkpoints.findIndex((cp) => cp.num === firstNum && !cp.isBlack)
+		if (anchorIdx > 0) {
+			const baseFen = canvasNotationCache.checkpoints[anchorIdx - 1].fen
+			const chess = new Chess()
+			try {
+				chess.load(baseFen)
+				const nextCheckpoints = canvasNotationCache.checkpoints.slice(0, anchorIdx)
+				const nextMoves = canvasNotationCache.moves.slice(0, anchorIdx)
+				for (const pair of pairs) {
+					for (let idx = 0; idx < pair.sans.length; idx++) {
+						const mv = chess.move(pair.sans[idx])
+						nextMoves.push(mv.san)
+						nextCheckpoints.push({ num: pair.num, isBlack: idx === 1, fen: chess.fen(), san: mv.san })
+					}
+				}
+				canvasNotationCache = {
+					rawSig,
+					moves: nextMoves,
+					checkpoints: nextCheckpoints,
+					fen: chess.fen(),
+					moveCount: nextMoves.length,
+				}
+				return canvasNotationCache
+			} catch {
+				// Fall through if anchor mismatched
+			}
+		}
+	}
+
+	return null
+}
+
+const detectCanvasPerspective = (canvas: HTMLCanvasElement, chess: Chess): "White" | "Black" | null => {
+	try {
+		const ctx = canvas.getContext("2d", { willReadFrequently: true }) ?? canvas.getContext("2d")
+		if (!ctx || canvas.width < 64 || canvas.height < 64) return null
+		const w = canvas.width
+		const h = canvas.height
+		const data = ctx.getImageData(0, 0, w, h).data
+		const cellW = w / 8
+		const cellH = h / 8
+
+		const sqOcc = new Array<boolean>(64).fill(false)
+		const sqWhite = new Array<boolean>(64).fill(false)
+
+		const sampleLuma = (px: number, py: number): { lu: number; sat: number; maxC: number; r: number; g: number; b: number } => {
+			const x = Math.max(0, Math.min(w - 1, px | 0))
+			const y = Math.max(0, Math.min(h - 1, py | 0))
+			const off = (y * w + x) * 4
+			const r = data[off]
+			const g = data[off + 1]
+			const b = data[off + 2]
+			const maxC = Math.max(r, g, b)
+			const minC = Math.min(r, g, b)
+			return { lu: 0.299 * r + 0.587 * g + 0.114 * b, sat: maxC - minC, maxC, r, g, b }
+		}
+
+		for (let row = 0; row < 8; row++) {
+			const top = row * cellH
+			for (let col = 0; col < 8; col++) {
+				const left = col * cellW
+				const edgePts = [
+					sampleLuma(left + cellW * 0.16, top + cellH * 0.16),
+					sampleLuma(left + cellW * 0.84, top + cellH * 0.16),
+					sampleLuma(left + cellW * 0.16, top + cellH * 0.84),
+					sampleLuma(left + cellW * 0.84, top + cellH * 0.84),
+				]
+				const bgR = (edgePts[0].r + edgePts[1].r + edgePts[2].r + edgePts[3].r) / 4
+				const bgG = (edgePts[0].g + edgePts[1].g + edgePts[2].g + edgePts[3].g) / 4
+				const bgB = (edgePts[0].b + edgePts[1].b + edgePts[2].b + edgePts[3].b) / 4
+				const bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB
+
+				const coreLumas: number[] = []
+				const grid7: number[] = []
+				let diffCount = 0
+				let brightWhite = 0
+				let brightAboveBg = 0
+				let solidDark = 0
+				for (let gy = 0; gy < 7; gy++) {
+					const py = top + (0.22 + gy * (0.56 / 6)) * cellH
+					const inCenterY = gy >= 1 && gy <= 5
+					for (let gx = 0; gx < 7; gx++) {
+						const px = left + (0.22 + gx * (0.56 / 6)) * cellW
+						const s = sampleLuma(px, py)
+						grid7.push(s.lu)
+						const manhattan = Math.abs(s.r - bgR) + Math.abs(s.g - bgG) + Math.abs(s.b - bgB)
+						if (manhattan > 38) diffCount++
+						if (inCenterY && gx >= 1 && gx <= 5) {
+							coreLumas.push(s.lu)
+							if (s.lu < 108) solidDark++
+							if (s.lu >= 166 && (s.sat <= 92 || s.maxC >= 200)) {
+								brightWhite++
+								if (s.lu > bgLuma + 16) brightAboveBg++
+							}
+						}
+					}
+				}
+				let edgeHits = 0
+				for (let gy = 0; gy < 7; gy++) {
+					for (let gx = 0; gx < 7; gx++) {
+						const idx7 = gy * 7 + gx
+						if (gx + 1 < 7 && Math.abs(grid7[idx7] - grid7[idx7 + 1]) >= 26) edgeHits++
+						if (gy + 1 < 7 && Math.abs(grid7[idx7] - grid7[idx7 + 7]) >= 26) edgeHits++
+					}
+				}
+				const occupied = diffCount >= 9 || edgeHits >= 10
+				sqOcc[row * 8 + col] = occupied
+				if (occupied) {
+					coreLumas.sort((a, b) => a - b)
+					const coreMedian = coreLumas[Math.floor(coreLumas.length / 2)]
+					sqWhite[row * 8 + col] =
+						bgLuma >= 175
+							? coreMedian >= 155 || (brightWhite >= 8 && solidDark <= 8 && brightWhite > solidDark)
+							: brightAboveBg >= 3 || coreMedian >= 132
+				}
+			}
+		}
+
+		const board = chess.board()
+		let whiteBottomScore = 0
+		let blackBottomScore = 0
+		for (let row = 0; row < 8; row++) {
+			for (let col = 0; col < 8; col++) {
+				const idx = row * 8 + col
+				const wPiece = board[row][col]
+				const bPiece = board[7 - row][7 - col]
+				if (wPiece) {
+					if (sqOcc[idx]) whiteBottomScore += sqWhite[idx] === (wPiece.color === "w") ? 3 : 0
+				} else if (!sqOcc[idx]) {
+					whiteBottomScore += 1
+				}
+				if (bPiece) {
+					if (sqOcc[idx]) blackBottomScore += sqWhite[idx] === (bPiece.color === "w") ? 3 : 0
+				} else if (!sqOcc[idx]) {
+					blackBottomScore += 1
+				}
+			}
+		}
+		if (whiteBottomScore >= blackBottomScore + 5) return "White"
+		if (blackBottomScore >= whiteBottomScore + 5) return "Black"
+		return null
+	} catch {
+		return null
+	}
+}
+
 const findActiveBoardInfo = ():
 	| { kind: "chesscom"; board: HTMLElement; root: Document | ShadowRoot }
 	| { kind: "chessground"; board: HTMLElement; root: Document | ShadowRoot }
 	| { kind: "datasquare"; board: HTMLElement; squares: { el: Element; sq: string }[] }
+	| { kind: "canvas_notation"; board: HTMLCanvasElement; root: Document | ShadowRoot }
 	| null => {
 	const roots = getAllRoots()
 
@@ -428,22 +844,18 @@ const findActiveBoardInfo = ():
 	const ds = findSquareNodesBoard()
 	if (ds) return { kind: "datasquare", board: ds.board, squares: ds.squares }
 
+	// 4. Canvas + visible SAN move timeline/notation boards (e.g. ChessPoint.org)
+	const cv = findVisibleSquareCanvas()
+	if (cv && getCanvasNotationState(cv.root) !== null) {
+		return { kind: "canvas_notation", board: cv.canvas, root: cv.root }
+	}
+
 	return null
 }
 
 export const getActiveBoardElement = (): HTMLElement | null => findActiveBoardInfo()?.board ?? null
 
-export const hasCanvasBoard = (): boolean => {
-	for (const root of getAllRoots()) {
-		for (const el of Array.from(root.querySelectorAll("canvas"))) {
-			const r = el.getBoundingClientRect()
-			if (r.width >= 200 && r.height >= 200) {
-				return true
-			}
-		}
-	}
-	return false
-}
+export const hasCanvasBoard = (): boolean => !!findVisibleSquareCanvas()
 
 export const isBoardDragging = (): boolean => {
 	const info = findActiveBoardInfo()
@@ -518,6 +930,20 @@ export const detectBottomPerspective = (): "White" | "Black" | null => {
 
 	if (info.kind === "chessground") {
 		return isCgFlipped(info.board) ? "Black" : "White"
+	}
+
+	if (info.kind === "canvas_notation") {
+		const st = getCanvasNotationState(info.root)
+		if (st) {
+			const ch = new Chess()
+			try {
+				ch.load(st.fen)
+				return detectCanvasPerspective(info.board, ch)
+			} catch {
+				return null
+			}
+		}
+		return null
 	}
 
 	// Universal [data-square] fallback: compare screen Y of rank-1 squares vs rank-8 squares
@@ -697,6 +1123,11 @@ const inferCastlingFlags = (pieceMap: Record<string, string>): string => {
  * works even when sites hide or restructure the move list on mobile WebView.
  */
 export const getBoardKey = (): string => {
+	const info = findActiveBoardInfo()
+	if (info?.kind === "canvas_notation") {
+		const st = getCanvasNotationState(info.root)
+		return st ? `canvas|${st.moveCount}|${st.fen}` : ""
+	}
 	const pieceMap = getPieceMap()
 	const keys = Object.keys(pieceMap).sort()
 	if (keys.length === 0) return ""
@@ -752,6 +1183,28 @@ const getMoves = () => {
 export const getChess = (forcedGamemode: string | null = null) => {
 	const modeEl = document.getElementById("cc-current-gamemode") as HTMLSpanElement | null
 	const gamemode = (forcedGamemode ?? modeEl?.innerText ?? "Standard") === "Standard"
+
+	const activeInfo = findActiveBoardInfo()
+	if (activeInfo?.kind === "canvas_notation") {
+		const st = getCanvasNotationState(activeInfo.root)
+		if (st) {
+			const chess = new Chess()
+			if (st.moves.length > 0 && st.checkpoints.length === st.moves.length) {
+				try {
+					for (const san of st.moves) chess.move(san)
+					return chess
+				} catch {
+					// Fallback directly to exact validated FEN
+				}
+			}
+			try {
+				chess.load(st.fen)
+				return chess
+			} catch {
+				// Fall through
+			}
+		}
+	}
 
 	const pieceMap = getPieceMap()
 	const hasBoard = Object.keys(pieceMap).length > 0

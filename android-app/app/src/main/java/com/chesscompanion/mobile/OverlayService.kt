@@ -191,11 +191,27 @@ class OverlayService : Service() {
 		}
 
 		try {
+			val alreadyRunning = bubbleView != null
 			setupOverlays()
 			if (initialColor == "Black" || initialColor == "White") {
 				applySideColorSelection(settings.sideColor, fromAuto = false)
 			}
 			if (mediaProjection != null && resultCode == Activity.RESULT_OK && resultData != null) {
+				if (alreadyRunning) {
+					isOutOfSync = false
+					consecutiveMismatchFrames = 0
+					analyzingFen = null
+					lastEval = null
+					lastDrawnBestMove = null
+					chessState.reset()
+					if (initialColor == null) {
+						orientationManuallyLocked = false
+						scanner?.resetAutoOrientation(unlock = true)
+					}
+					scanner?.forceEmitNextFrame()
+					updateBubbleState(active = isScanning, outOfSync = false)
+					redrawArrows()
+				}
 				scanner?.attachAndStart(mediaProjection!!)
 			}
 		} catch (e: Exception) {
@@ -1125,11 +1141,12 @@ class OverlayService : Service() {
 	}
 
 	private fun updateReadouts(result: EvalResult) {
+		val turnLabel = chessState.getTurnColor().label
 		val isOppTurn = chessState.getTurnColor() != settings.sideColor
 		bestMoveText?.text = if (isOppTurn) {
-			"Opp move: ${result.bestMove}"
+			"$turnLabel (Opp) → ${result.bestMove}"
 		} else {
-			"Best move: ${result.bestMove}"
+			"$turnLabel → ${result.bestMove}"
 		}
 		evalText?.text = "Eval (for white): ${result.evaluation}"
 		depthText?.text = if (result.source == "cloud") {

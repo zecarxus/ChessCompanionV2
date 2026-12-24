@@ -81,8 +81,8 @@ class ScreenBoardScanner(
 		override fun run() {
 			if (!scanning || released) return
 			processLatestFrame()
-			// Fast 65ms polling with 2-frame stability (~130ms) eliminates mid-slide ghosts while staying super snappy.
-			val nextDelay = if (boardVisible) 65L else 550L
+			// Fast 50ms polling with 3-frame stability (~100ms settle) eliminates mid-slide ghosts cleanly.
+			val nextDelay = if (boardVisible) 50L else 550L
 			workerHandler?.postDelayed(this, nextDelay)
 		}
 	}
@@ -467,9 +467,9 @@ class ScreenBoardScanner(
 				pendingSignature = sig
 				pendingStableCount = 1
 			}
-			// Require 2 identical consecutive frames before emitting occupancy changes so sliding piece
-			// animations (e.g. e2 sliding past e3 on its way to e4) never flip ChessState's turn wrong!
-			val isStable = pendingStableCount >= 2
+			// Require 3 identical consecutive frames (~100ms settle) before emitting occupancy changes so sliding
+			// animations (e.g. e2->e3->e4 or Qd1->d2->d4) never get locked in as intermediate legal moves!
+			val isStable = pendingStableCount >= 3
 			if ((newlyDetected && isStable) || (isStable && sig != lastSentSignature)) {
 				lastSentSignature = sig
 				val occCopy = occBuffer.copyOf()
@@ -771,12 +771,13 @@ class ScreenBoardScanner(
 							(centerBrightWhite >= 8 && centerSolidDark <= 8 && centerBrightWhite > centerSolidDark) ||
 							(coreP80 >= 188.0 && centerSolidDark <= 7)
 					} else {
-						// Dark square: White pieces ALWAYS expose bright white core pixels above bgLuma,
-						// whereas Black pieces stay dark throughout the 5x5 core.
-						centerBrightAboveBg >= 3 ||
-							(coreP80 >= 168.0 && coreP80 > bgLuma + 15.0) ||
+						// Dark square: White pieces expose bright white core fill exceeding any outline strokes,
+						// whereas Black pieces (even with thin white inner detail lines) stay predominantly dark.
+						coreMedian >= 140.0 ||
 							pMedian >= 132.0 ||
-							(whiteRatio >= 0.09 && darkRatio < 0.38)
+							(centerBrightAboveBg >= 4 && centerSolidDark <= 9 && centerBrightWhite >= centerSolidDark) ||
+							(coreP80 >= 180.0 && centerSolidDark <= 8 && centerBrightAboveBg >= 4) ||
+							(whiteRatio >= 0.12 && darkRatio < 0.35)
 					}
 				}
 

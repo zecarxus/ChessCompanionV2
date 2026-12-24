@@ -1,4 +1,4 @@
-import type { Chess } from "chess.js"
+import { Chess } from "chess.js"
 import copy from "copy-to-clipboard"
 import { areArrowsHidden, clearArrows, hideArrows, renderArrows, showArrows, type ArrowDrawItem } from "./arrows.js"
 import { detectBottomPerspective, getChess, hasCanvasBoard } from "./content.js"
@@ -440,6 +440,9 @@ export const loadPopup = () => {
 
 	const whiteButton = document.getElementById("cc-white-button") as HTMLButtonElement
 	const blackButton = document.getElementById("cc-black-button") as HTMLButtonElement
+	const currentMultiline = document.getElementById("cc-current-multiline") as HTMLSpanElement
+	const localML = localStorage.getItem("cc-popup-multilines")
+	if (localML) currentMultiline.innerText = localML
 
 	const syncColorStyles = () => {
 		const isWhite = currentColor.innerText !== "Black"
@@ -465,7 +468,7 @@ export const loadPopup = () => {
 		}
 
 		const bestEval = parse(info.evaluation)
-		const maxLines = Math.min(info.lines.length, parseInt(currentMultiline.innerText))
+		const maxLines = Math.min(info.lines.length, parseInt(currentMultiline?.innerText || "3", 10) || 3)
 		const picked: ArrowDrawItem[] = []
 		const seenMoves = new Set<string>()
 		for (let i = 0; i < maxLines; i++) {
@@ -579,10 +582,6 @@ export const loadPopup = () => {
 	})
 
 	/* ------------------------------- Multilines ------------------------------- */
-	const currentMultiline = document.getElementById("cc-current-multiline") as HTMLSpanElement
-	const localML = localStorage.getItem("cc-popup-multilines")
-	if (localML) currentMultiline.innerText = localML
-
 	const plusButton = document.getElementById("cc-ml-plus-button") as HTMLButtonElement
 	const minusButton = document.getElementById("cc-ml-minus-button") as HTMLButtonElement
 	const toggleBoxesButton = document.getElementById("cc-toggle-boxes-button") as HTMLButtonElement
@@ -692,8 +691,23 @@ export const loadPopup = () => {
 					clearArrows()
 					return
 				}
-				const bm = info?.lines[0]?.moves?.[0] ?? "N/A"
-				currentBM.innerText = info.isOpponentTurn ? `${bm} (Opp)` : bm
+				const uci = info?.lines[0]?.moves?.[0] ?? "N/A"
+				const sideName = info.game?.turn() === "b" ? "Black" : "White"
+				let displayMove = uci
+				if (uci.length >= 4 && info.game) {
+					try {
+						const probe = new Chess(info.game.fen())
+						const mv = probe.move({
+							from: uci.slice(0, 2),
+							to: uci.slice(2, 4),
+							promotion: uci.length >= 5 ? uci[4] : undefined,
+						})
+						if (mv?.san) displayMove = `${mv.san} (${uci})`
+					} catch {
+						// Fall back to raw UCI if transient
+					}
+				}
+				currentBM.innerText = `${sideName} → ${displayMove}`
 				currentEval.innerText = info.evaluation
 				currentDepth.innerText = info.cloud ? `${info.depth} (cloud)` : `${info.depth}`
 				drawCurrentArrows()

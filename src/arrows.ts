@@ -110,7 +110,21 @@ const buildArrowLine = (doc: Document, item: ArrowDrawItem): SVGLineElement => {
 
 let arrows: SVGElement | null = null
 let defsEl: SVGDefsElement | null = null
+let attachedTargetBoard: HTMLElement | null = null
 let lastSignature = ""
+
+const syncCanvasOverlayRect = () => {
+	if (!arrows || !attachedTargetBoard || attachedTargetBoard.tagName !== "CANVAS") return
+	const parent = arrows.parentElement
+	if (!parent) return
+	const bRect = attachedTargetBoard.getBoundingClientRect()
+	const pRect = parent.getBoundingClientRect()
+	if (bRect.width <= 0 || bRect.height <= 0) return
+	arrows.style.left = `${bRect.left - pRect.left - parent.clientLeft + parent.scrollLeft}px`
+	arrows.style.top = `${bRect.top - pRect.top - parent.clientTop + parent.scrollTop}px`
+	arrows.style.width = `${bRect.width}px`
+	arrows.style.height = `${bRect.height}px`
+}
 
 /**
  * Atomically updates the overlay SVG using a DocumentFragment and skips redraws when
@@ -118,6 +132,7 @@ let lastSignature = ""
  */
 export const renderArrows = (items: ArrowDrawItem[]) => {
 	if (!arrows) return
+	syncCanvasOverlayRect()
 	const perspective = isWhitePerspective() ? "W" : "B"
 	const sig = `${perspective}|${items.map((it) => `${it.from}${it.to}:${it.opacity.toFixed(2)}:${it.isBest ? 1 : 0}:${it.isOpponentTurn ? 1 : 0}`).join(",")}`
 	if (sig === lastSignature) return
@@ -130,9 +145,9 @@ export const renderArrows = (items: ArrowDrawItem[]) => {
 	// Draw highlight boxes behind all arrows first.
 	const best = items.find((it) => it.isBest)
 	if (best) {
-		const destFill = best.isOpponentTurn ? "rgba(14, 165, 233, 0.24)" : "rgba(16, 185, 129, 0.25)"
+		const destFill = best.isOpponentTurn ? "rgba(14, 165, 233, 0.12)" : "rgba(16, 185, 129, 0.12)"
 		const destStroke = best.isOpponentTurn ? "#0ea5e9" : "#10b981"
-		for (const el of buildSquareBoxNodes(doc, best.from, "rgba(239, 68, 68, 0.25)", "#ef4444")) {
+		for (const el of buildSquareBoxNodes(doc, best.from, "rgba(239, 68, 68, 0.12)", "#ef4444")) {
 			frag.appendChild(el)
 		}
 		for (const el of buildSquareBoxNodes(doc, best.to, destFill, destStroke)) {
@@ -150,13 +165,14 @@ export const renderArrows = (items: ArrowDrawItem[]) => {
 
 export const createArrow = (_start: string, _end: string, opacity: number, isBest = false) => {
 	if (!arrows) return
+	syncCanvasOverlayRect()
 	const doc = arrows.ownerDocument ?? document
 	if (isBest) {
 		const afterDefs = defsEl?.nextSibling ?? null
-		for (const el of buildSquareBoxNodes(doc, _start, "rgba(239, 68, 68, 0.25)", "#ef4444")) {
+		for (const el of buildSquareBoxNodes(doc, _start, "rgba(239, 68, 68, 0.12)", "#ef4444")) {
 			arrows.insertBefore(el, afterDefs)
 		}
-		for (const el of buildSquareBoxNodes(doc, _end, "rgba(16, 185, 129, 0.25)", "#10b981")) {
+		for (const el of buildSquareBoxNodes(doc, _end, "rgba(16, 185, 129, 0.12)", "#10b981")) {
 			arrows.insertBefore(el, afterDefs)
 		}
 	}
@@ -186,7 +202,14 @@ export const areArrowsHidden = () => arrows?.style.display === "none"
 
 export const isArrowsAttached = (targetBoard?: HTMLElement | null): boolean => {
 	if (!arrows || !arrows.isConnected) return false
-	if (targetBoard) return arrows.parentElement === targetBoard
+	if (targetBoard) {
+		if (targetBoard.tagName === "CANVAS") {
+			if (attachedTargetBoard !== targetBoard) return false
+			syncCanvasOverlayRect()
+			return true
+		}
+		return arrows.parentElement === targetBoard
+	}
 	return true
 }
 
@@ -196,21 +219,35 @@ export const loadArrows = (targetBoard?: HTMLElement | null) => {
 		((document.querySelector("wc-chess-board") ??
 			document.querySelector("chess-board") ??
 			document.querySelector("cg-board")) as HTMLElement | null)
-	if (arrows && chessBoard && arrows.parentElement === chessBoard && arrows.isConnected) {
+	if (!chessBoard) throw new Error("No chess board found")
+
+	const isCanvas = chessBoard.tagName === "CANVAS"
+	const hostEl = isCanvas ? (chessBoard.parentElement ?? chessBoard.ownerDocument?.body) : chessBoard
+	if (!hostEl) throw new Error("No chess board container found")
+
+	if (arrows && arrows.isConnected && ((isCanvas && attachedTargetBoard === chessBoard && arrows.parentElement === hostEl) || (!isCanvas && arrows.parentElement === hostEl))) {
+		if (isCanvas) syncCanvasOverlayRect()
 		return
 	}
 	if (arrows && arrows.parentElement) {
 		arrows.remove()
 	}
-	if (!chessBoard) throw new Error("No chess board found")
 
 	const doc = chessBoard.ownerDocument ?? document
+	attachedTargetBoard = chessBoard
 	arrows = doc.createElementNS("http://www.w3.org/2000/svg", "svg")
 	arrows.setAttribute("viewBox", "0 0 100 100")
+	arrows.setAttribute("preserveAspectRatio", "none")
 	arrows.style.position = "absolute"
-	arrows.style.inset = "0"
-	arrows.style.width = "100%"
-	arrows.style.height = "100%"
+	if (!isCanvas) {
+		arrows.style.inset = "0"
+		arrows.style.width = "100%"
+		arrows.style.height = "100%"
+	}
+	arrows.style.margin = "0"
+	arrows.style.padding = "0"
+	arrows.style.border = "none"
+	arrows.style.boxSizing = "border-box"
 	arrows.style.pointerEvents = "none"
 	arrows.style.zIndex = "9999"
 
@@ -220,7 +257,8 @@ export const loadArrows = (targetBoard?: HTMLElement | null) => {
 	lastSignature = ""
 
 	const winView = doc.defaultView ?? window
-	const computedPos = winView.getComputedStyle(chessBoard).position
-	if (computedPos === "static") chessBoard.style.position = "relative"
-	chessBoard.appendChild(arrows)
+	const computedPos = winView.getComputedStyle(hostEl).position
+	if (computedPos === "static") hostEl.style.position = "relative"
+	hostEl.appendChild(arrows)
+	if (isCanvas) syncCanvasOverlayRect()
 }
