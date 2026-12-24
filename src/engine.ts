@@ -394,6 +394,9 @@ export const updateEngine = () => {
 	if (analysisActive) recheckTurnNow()
 }
 
+let pointerCheckBound = false
+let pointerCheckHandler: (() => void) | null = null
+
 const ensureWatchers = (callback: () => unknown) => {
 	const checkBoardChange = () => {
 		if (!analysisActive) return
@@ -432,6 +435,7 @@ const ensureWatchers = (callback: () => unknown) => {
 				if (Object.keys(nextMap).length > 0) prevPlacementMap = nextMap
 				// Commit lastBoardKey ONLY after getChess() succeeds so transient animations never freeze the loop!
 				lastBoardKey = curKey
+				colorSyncHandler?.()
 				startEval(nextChess, callback)
 			} catch {
 				// Transient empty/animating board frame — retry automatically on next tick
@@ -448,7 +452,16 @@ const ensureWatchers = (callback: () => unknown) => {
 	}
 
 	if (checker) clearInterval(checker)
-	checker = setInterval(checkBoardChange, 120)
+	checker = setInterval(checkBoardChange, 85)
+
+	if (!pointerCheckBound) {
+		pointerCheckBound = true
+		pointerCheckHandler = () => {
+			if (analysisActive) triggerFastCheck()
+		}
+		document.addEventListener("pointerup", pointerCheckHandler, { passive: true, capture: true })
+		document.addEventListener("touchend", pointerCheckHandler, { passive: true, capture: true })
+	}
 
 	if (!moveObserver) {
 		moveObserver = new MutationObserver((mutations) => {
@@ -484,6 +497,12 @@ const stopWatchers = () => {
 	if (checkDebounceTimer) {
 		clearTimeout(checkDebounceTimer)
 		checkDebounceTimer = null
+	}
+	if (pointerCheckBound && pointerCheckHandler) {
+		document.removeEventListener("pointerup", pointerCheckHandler, true)
+		document.removeEventListener("touchend", pointerCheckHandler, true)
+		pointerCheckBound = false
+		pointerCheckHandler = null
 	}
 	if (moveObserver) {
 		moveObserver.disconnect()

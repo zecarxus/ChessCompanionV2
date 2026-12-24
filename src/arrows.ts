@@ -112,6 +112,18 @@ let arrows: SVGElement | null = null
 let defsEl: SVGDefsElement | null = null
 let attachedTargetBoard: HTMLElement | null = null
 let lastSignature = ""
+let canvasNormRect = { rx: 0, ry: 0, rw: 1, rh: 1 }
+let canvasListenersAttached = false
+
+export const setCanvasNormRect = (rect: { rx: number; ry: number; rw: number; rh: number }) => {
+	const changed =
+		Math.abs(canvasNormRect.rx - rect.rx) > 0.002 ||
+		Math.abs(canvasNormRect.ry - rect.ry) > 0.002 ||
+		Math.abs(canvasNormRect.rw - rect.rw) > 0.002 ||
+		Math.abs(canvasNormRect.rh - rect.rh) > 0.002
+	canvasNormRect = { ...rect }
+	if (changed) syncCanvasOverlayRect()
+}
 
 const syncCanvasOverlayRect = () => {
 	if (!arrows || !attachedTargetBoard || attachedTargetBoard.tagName !== "CANVAS") return
@@ -120,10 +132,21 @@ const syncCanvasOverlayRect = () => {
 	const bRect = attachedTargetBoard.getBoundingClientRect()
 	const pRect = parent.getBoundingClientRect()
 	if (bRect.width <= 0 || bRect.height <= 0) return
-	arrows.style.left = `${bRect.left - pRect.left - parent.clientLeft + parent.scrollLeft}px`
-	arrows.style.top = `${bRect.top - pRect.top - parent.clientTop + parent.scrollTop}px`
-	arrows.style.width = `${bRect.width}px`
-	arrows.style.height = `${bRect.height}px`
+	const gridLeft = bRect.left + bRect.width * canvasNormRect.rx
+	const gridTop = bRect.top + bRect.height * canvasNormRect.ry
+	const gridW = bRect.width * canvasNormRect.rw
+	const gridH = bRect.height * canvasNormRect.rh
+	arrows.style.left = `${gridLeft - pRect.left - parent.clientLeft + parent.scrollLeft}px`
+	arrows.style.top = `${gridTop - pRect.top - parent.clientTop + parent.scrollTop}px`
+	arrows.style.width = `${gridW}px`
+	arrows.style.height = `${gridH}px`
+}
+
+const ensureCanvasListeners = () => {
+	if (canvasListenersAttached || typeof window === "undefined") return
+	canvasListenersAttached = true
+	window.addEventListener("scroll", syncCanvasOverlayRect, true)
+	window.addEventListener("resize", syncCanvasOverlayRect)
 }
 
 /**
@@ -260,5 +283,8 @@ export const loadArrows = (targetBoard?: HTMLElement | null) => {
 	const computedPos = winView.getComputedStyle(hostEl).position
 	if (computedPos === "static") hostEl.style.position = "relative"
 	hostEl.appendChild(arrows)
-	if (isCanvas) syncCanvasOverlayRect()
+	if (isCanvas) {
+		ensureCanvasListeners()
+		syncCanvasOverlayRect()
+	}
 }

@@ -1,7 +1,7 @@
 import { Chess } from "chess.js"
 import copy from "copy-to-clipboard"
 import { areArrowsHidden, clearArrows, hideArrows, renderArrows, showArrows, type ArrowDrawItem } from "./arrows.js"
-import { detectBottomPerspective, getChess, hasCanvasBoard } from "./content.js"
+import { detectBottomPerspective, getChess, hasCanvasBoard, setCanvasPerspectiveHint } from "./content.js"
 import { info, registerColorSyncHandler, recheckTurnNow, setMaxDepth, setMultilines, startEval, stopEval, updateEngine } from "./engine.js"
 import { toast } from "./util.js"
 
@@ -507,7 +507,10 @@ export const loadPopup = () => {
 	let manualColorOverride = false
 
 	const applyColorSelection = (color: "White" | "Black", isManual: boolean) => {
-		if (isManual) manualColorOverride = true
+		if (isManual) {
+			manualColorOverride = true
+			setCanvasPerspectiveHint(color)
+		}
 		const changed = currentColor.innerText !== color
 		currentColor.innerText = color
 		localStorage.setItem("cc-popup-color", color)

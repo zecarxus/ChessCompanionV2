@@ -540,7 +540,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 
 		AlertDialog.Builder(this)
 			.setTitle("Open Chess Website")
-			.setMessage("Supports Chess.com, Lichess, ChessPoint, and universal DOM chessboards. Canvas-only sites need Screen Overlay mode.")
+			.setMessage("Supports Chess.com, Lichess, ChessPoint (<canvas>), and universal DOM chessboards natively.")
 			.setView(container)
 			.setPositiveButton("Go") { _, _ ->
 				val target = normalizeUrl(input.text?.toString())

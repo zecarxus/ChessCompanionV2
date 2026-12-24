@@ -576,8 +576,8 @@ class ScreenBoardScanner(
 		return false
 	}
 
-	private val bgEdgeFracsX = floatArrayOf(0.15f, 0.85f, 0.15f, 0.85f, 0.50f, 0.15f, 0.85f)
-	private val bgEdgeFracsY = floatArrayOf(0.15f, 0.15f, 0.85f, 0.85f, 0.15f, 0.50f, 0.50f)
+	private val bgEdgeFracsX = floatArrayOf(0.20f, 0.80f, 0.20f, 0.74f, 0.50f, 0.14f, 0.86f)
+	private val bgEdgeFracsY = floatArrayOf(0.13f, 0.13f, 0.87f, 0.86f, 0.12f, 0.50f, 0.50f)
 
 	/**
 	 * Outputs occupancy & piece color in FEN square order (index 0 = a8, 63 = h1),
@@ -657,6 +657,7 @@ class ScreenBoardScanner(
 				var pieceCount = 0
 				var darkCount = 0
 				var whiteCoreCount = 0
+				var cyanDotCount = 0
 				var centerValid = 0
 				var centerSolidDark = 0
 				var centerBrightWhite = 0
@@ -697,7 +698,8 @@ class ScreenBoardScanner(
 						val minC = min(r, min(g, b))
 						val sat = maxC - minC
 						val isDarkPx = (lu < bgLuma - 34.0 && (lu < 122.0 || sat < 42)) || (bgLuma < 90.0 && lu < 45.0)
-						val isBrightCore = lu >= 166.0 && (sat <= 92 || maxC >= 200)
+						val isCyanTint = g >= 155 && b >= 155 && r <= g - 35 && r <= b - 35 && sat >= 42
+						val isBrightCore = lu >= 166.0 && !isCyanTint && (sat <= 92 || maxC >= 200)
 
 						if (inCenterY && gx in 2..6 && centerValid < 25) {
 							coreLumas[centerValid] = lu
@@ -717,6 +719,7 @@ class ScreenBoardScanner(
 							pieceLumas[pieceCount] = lu
 							pieceCount++
 							if (isDarkPx) darkCount++
+							if (isCyanTint) cyanDotCount++
 							if (isBrightCore && !isDarkPx) {
 								whiteCoreCount++
 							}
@@ -747,8 +750,10 @@ class ScreenBoardScanner(
 				val darkRatio = darkCount * invValid
 				val whiteRatio = whiteCoreCount * invValid
 				val edgeRatio = if (edgePairs > 0) edgeHits.toDouble() / edgePairs else 0.0
+				val isCyanMoveDotOnly = cyanDotCount >= 3 && darkCount <= 1 && whiteCoreCount <= 2 && pieceRatio < 0.24
 
-				val occupied = (edgeRatio >= 0.14 || (edgeRatio >= 0.10 && pieceRatio >= 0.30)) &&
+				val occupied = !isCyanMoveDotOnly &&
+					(edgeRatio >= 0.14 || (edgeRatio >= 0.10 && pieceRatio >= 0.30)) &&
 					(darkRatio >= 0.10 || whiteRatio >= 0.08 || pieceRatio >= 0.22)
 
 				val isWhitePiece = if (!occupied) {

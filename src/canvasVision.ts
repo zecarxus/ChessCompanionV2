@@ -1,0 +1,1378 @@
+import { Chess, type Color, type PieceSymbol } from "chess.js"
+
+export interface CanvasGridRect {
+	left: number
+	top: number
+	width: number
+	height: number
+}
+
+export interface CanvasNormRect {
+	rx: number
+	ry: number
+	rw: number
+	rh: number
+}
+
+export interface CanvasBoardSample {
+	width: number
+	height: number
+	gridRect: CanvasGridRect
+	normRect: CanvasNormRect
+	/** Visual 8x8 arrays (row 0 = top of screen, col 0 = left of screen) */
+	visOcc: boolean[]
+	visWhite: boolean[]
+	visHighlight: boolean[]
+	/** True when square shows ChessPoint-style red check/danger highlight */
+	visCheck: boolean[]
+	/** 16x16 foreground mask + signed relative luma descriptors per visual square */
+	visDescriptors: (Float32Array | null)[]
+	/** Mean visual signature string for quick equality checks */
+	visSig: string
+}
+
+export interface LearnedTemplates {
+	host: string
+	/** Keys like 'wP', 'wN', ..., 'bK' -> length 512 Float32Array (256 fg + 256 relLuma) */
+	pieces: Record<string, Float32Array>
+	samplesPerPiece: Record<string, number>
+}
+
+export interface CanvasTrackerResult {
+	chess: Chess
+	fen: string
+	moveCount: number
+	perspective: "White" | "Black"
+	normRect: CanvasNormRect
+	source: "canvas_track" | "canvas_timeline" | "canvas_reconstruct"
+	sig: string
+}
+
+const DESC_SIZE = 16
+const DESC_LEN = DESC_SIZE * DESC_SIZE * 2
+const STORAGE_PREFIX = "cc-canvas-tpl-v1:"
+
+const samplePixel = (
+	data: Uint8ClampedArray,
+	w: number,
+	h: number,
+	px: number,
+	py: number,
+): { r: number; g: number; b: number; lu: number; sat: number; maxC: number } => {
+	const x = Math.max(0, Math.min(w - 1, px | 0))
+	const y = Math.max(0, Math.min(h - 1, py | 0))
+	const off = (y * w + x) * 4
+	const r = data[off]
+	const g = data[off + 1]
+	const b = data[off + 2]
+	const maxC = r > g ? (r > b ? r : b) : g > b ? g : b
+	const minC = r < g ? (r < b ? r : b) : g < b ? g : b
+	return {
+		r,
+		g,
+		b,
+		lu: 0.299 * r + 0.587 * g + 0.114 * b,
+		sat: maxC - minC,
+		maxC,
+	}
+}
+
+const medianNum = (arr: number[]): number => {
+	if (arr.length === 0) return 128
+	const copy = arr.slice().sort((a, b) => a - b)
+	return copy[Math.floor(copy.length / 2)]
+}
+
+const seamEnergy = (
+	data: Uint8ClampedArray,
+	w: number,
+	h: number,
+	x1: number,
+	y1: number,
+	x2: number,
+	y2: number,
+): number => {
+	const p1 = samplePixel(data, w, h, x1, y1)
+	const p2 = samplePixel(data, w, h, x2, y2)
+	const dl = Math.abs(p1.lu - p2.lu)
+	const dc = (Math.abs(p1.r - p2.r) + Math.abs(p1.g - p2.g) + Math.abs(p1.b - p2.b)) * 0.45
+	return dl > dc ? dl : dc
+}
+
+/**
+ * Detects whether a <canvas> has a thin outer border/padding around its 8x8 checkerboard,
+ * returning the pixel-exact CanvasGridRect of the 8x8 squares inside the canvas.
+ */
+export const detectCanvasInnerGrid = (data: Uint8ClampedArray, w: number, h: number): CanvasGridRect => {
+	const fallback: CanvasGridRect = { left: 0, top: 0, width: w, height: h }
+	if (w < 64 || h < 64) return fallback
+
+	const scoreRect = (left: number, top: number, sizeW: number, sizeH: number): number => {
+		const cw = sizeW / 8
+		const ch = sizeH / 8
+		const ox = Math.max(2, Math.round(cw * 0.08))
+		const oy = Math.max(2, Math.round(ch * 0.08))
+		let total = 0
+		for (let k = 1; k <= 7; k++) {
+			const sx = left + k * cw
+			const sy = top + k * ch
+			for (let idx = 0; idx < 8; idx++) {
+				const py1 = top + (idx + 0.2) * ch
+				const py2 = top + (idx + 0.8) * ch
+				const px1 = left + (idx + 0.2) * cw
+				const px2 = left + (idx + 0.8) * cw
+				total += seamEnergy(data, w, h, sx + ox, py1, sx - ox, py1)
+				total += seamEnergy(data, w, h, sx + ox, py2, sx - ox, py2)
+				total += seamEnergy(data, w, h, px1, sy + oy, px1, sy - oy)
+				total += seamEnergy(data, w, h, px2, sy + oy, px2, sy - oy)
+			}
+		}
+		return total
+	}
+
+	const baseScore = scoreRect(0, 0, w, h)
+	let bestRect = fallback
+	let bestScore = baseScore
+
+	// Test symmetric & slightly asymmetric outer border trims up to 4.5% of canvas dimension
+	const maxPad = Math.max(2, Math.floor(Math.min(w, h) * 0.045))
+	const step = Math.max(1, Math.floor(maxPad / 6))
+	for (let pad = step; pad <= maxPad; pad += step) {
+		const sw = w - pad * 2
+		const sh = h - pad * 2
+		if (sw < 64 || sh < 64) continue
+		const sc = scoreRect(pad, pad, sw, sh)
+		if (sc > bestScore * 1.03) {
+			bestScore = sc
+			bestRect = { left: pad, top: pad, width: sw, height: sh }
+		}
+	}
+
+	return bestRect
+}
+
+/**
+ * Verifies a <canvas> actually renders an 8x8 alternating checkerboard grid so non-chess canvases
+ * (e.g., clocks, charts, avatars) are never mistaken for a chessboard.
+ */
+export const isCanvasCheckerboard = (data: Uint8ClampedArray, w: number, h: number): boolean => {
+	if (w < 64 || h < 64) return false
+	const grid = detectCanvasInnerGrid(data, w, h)
+	const cw = grid.width / 8
+	const ch = grid.height / 8
+	const ox = Math.max(2, Math.round(cw * 0.08))
+	const oy = Math.max(2, Math.round(ch * 0.08))
+	let vHits = 0
+	let vTotal = 0
+	let hHits = 0
+	let hTotal = 0
+	for (let k = 1; k <= 7; k++) {
+		const sx = grid.left + k * cw
+		const sy = grid.top + k * ch
+		for (let i = 0; i < 8; i++) {
+			const py = grid.top + (i + 0.22) * ch
+			const px = grid.left + (i + 0.22) * cw
+			vTotal++
+			hTotal++
+			if (seamEnergy(data, w, h, sx + ox, py, sx - ox, py) >= 14) vHits++
+			if (seamEnergy(data, w, h, px, sy + oy, px, sy - oy) >= 14) hHits++
+		}
+	}
+	return vHits / vTotal >= 0.42 && hHits / hTotal >= 0.42
+}
+
+const BG_EDGE_FRACS: [number, number][] = [
+	[0.20, 0.13],
+	[0.50, 0.12],
+	[0.80, 0.13],
+	[0.14, 0.50],
+	[0.86, 0.50],
+	[0.20, 0.87],
+	[0.50, 0.88],
+	[0.74, 0.86],
+]
+
+const extractDescriptor = (
+	data: Uint8ClampedArray,
+	w: number,
+	h: number,
+	sqLeft: number,
+	sqTop: number,
+	cellW: number,
+	cellH: number,
+	bgR: number,
+	bgG: number,
+	bgB: number,
+	bgLuma: number,
+): Float32Array => {
+	const desc = new Float32Array(DESC_LEN)
+	const half = DESC_SIZE * DESC_SIZE
+	for (let gy = 0; gy < DESC_SIZE; gy++) {
+		const py = sqTop + (0.14 + (gy / (DESC_SIZE - 1)) * 0.72) * cellH
+		for (let gx = 0; gx < DESC_SIZE; gx++) {
+			const px = sqLeft + (0.14 + (gx / (DESC_SIZE - 1)) * 0.72) * cellW
+			const s = samplePixel(data, w, h, px, py)
+			const manhattan = Math.abs(s.r - bgR) + Math.abs(s.g - bgG) + Math.abs(s.b - bgB)
+			const fg = Math.max(0, Math.min(1, (manhattan - 26) / 90))
+			const relL = Math.max(-1, Math.min(1, (s.lu - bgLuma) / 140))
+			const idx = gy * DESC_SIZE + gx
+			desc[idx] = fg
+			desc[half + idx] = relL
+		}
+	}
+	return desc
+}
+
+/**
+ * Reads all 64 visual squares directly from clean <canvas> RGBA pixels.
+ * Completely immune to companion SVG arrows, red check borders, cyan legal dots, and coord text.
+ */
+export const analyzeCanvasPixels = (
+	data: Uint8ClampedArray,
+	w: number,
+	h: number,
+	cachedGridRect?: CanvasGridRect | null,
+): CanvasBoardSample => {
+	const gridRect = cachedGridRect ?? detectCanvasInnerGrid(data, w, h)
+	const cellW = gridRect.width / 8
+	const cellH = gridRect.height / 8
+
+	const visOcc = new Array<boolean>(64).fill(false)
+	const visWhite = new Array<boolean>(64).fill(false)
+	const visHighlight = new Array<boolean>(64).fill(false)
+	const visCheck = new Array<boolean>(64).fill(false)
+	const visDescriptors = new Array<Float32Array | null>(64).fill(null)
+
+	const sqBgR = new Array<number>(64).fill(0)
+	const sqBgG = new Array<number>(64).fill(0)
+	const sqBgB = new Array<number>(64).fill(0)
+	const parityR: [number[], number[]] = [[], []]
+	const parityG: [number[], number[]] = [[], []]
+	const parityB: [number[], number[]] = [[], []]
+
+	const sigChars: string[] = []
+
+	for (let row = 0; row < 8; row++) {
+		const sqTop = gridRect.top + row * cellH
+		for (let col = 0; col < 8; col++) {
+			const sqLeft = gridRect.left + col * cellW
+			const idx = row * 8 + col
+
+			const rs: number[] = []
+			const gs: number[] = []
+			const bs: number[] = []
+			for (const [fx, fy] of BG_EDGE_FRACS) {
+				const p = samplePixel(data, w, h, sqLeft + fx * cellW, sqTop + fy * cellH)
+				rs.push(p.r)
+				gs.push(p.g)
+				bs.push(p.b)
+			}
+			const bgR = medianNum(rs)
+			const bgG = medianNum(gs)
+			const bgB = medianNum(bs)
+			const bgLuma = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB
+			sqBgR[idx] = bgR
+			sqBgG[idx] = bgG
+			sqBgB[idx] = bgB
+
+			const par = (row + col) & 1
+			parityR[par].push(bgR)
+			parityG[par].push(bgG)
+			parityB[par].push(bgB)
+
+			// Check for ChessPoint red check square border or reddish tint
+			const edgeCheck = samplePixel(data, w, h, sqLeft + cellW * 0.5, sqTop + cellH * 0.06)
+			const isRedBorder = edgeCheck.r >= 150 && edgeCheck.r - edgeCheck.g >= 55 && edgeCheck.r - edgeCheck.b >= 55
+			const isRedBg = bgR >= 165 && bgR - bgG >= 45 && bgR - bgB >= 45
+			visCheck[idx] = isRedBorder || isRedBg
+
+			// 9x9 inner grid sampling
+			const gridN = 9
+			const gridLuma = new Float32Array(gridN * gridN)
+			const coreLumas: number[] = []
+			const pieceLumas: number[] = []
+			let diffCount = 0
+			let darkCount = 0
+			let whiteCoreCount = 0
+			let cyanDotCount = 0
+			let centerSolidDark = 0
+			let centerBrightWhite = 0
+			let centerBrightAboveBg = 0
+
+			for (let gy = 0; gy < gridN; gy++) {
+				const py = sqTop + (0.21 + gy * (0.58 / (gridN - 1))) * cellH
+				const inCenterY = gy >= 2 && gy <= 6
+				for (let gx = 0; gx < gridN; gx++) {
+					const px = sqLeft + (0.21 + gx * (0.58 / (gridN - 1))) * cellW
+					const s = samplePixel(data, w, h, px, py)
+					gridLuma[gy * gridN + gx] = s.lu
+
+					const manhattan = Math.abs(s.r - bgR) + Math.abs(s.g - bgG) + Math.abs(s.b - bgB)
+					const isDarkPx = (s.lu < bgLuma - 34 && (s.lu < 122 || s.sat < 42)) || (bgLuma < 90 && s.lu < 45)
+					const isCyanTint = s.g >= 155 && s.b >= 155 && s.r <= s.g - 35 && s.r <= s.b - 35 && s.sat >= 42
+					const isBrightCore = s.lu >= 166 && !isCyanTint && (s.sat <= 92 || s.maxC >= 200)
+
+					if (inCenterY && gx >= 2 && gx <= 6) {
+						coreLumas.push(s.lu)
+						if (s.lu < 108 || (isDarkPx && s.lu < 125)) centerSolidDark++
+						if (isBrightCore) {
+							centerBrightWhite++
+							if (s.lu > bgLuma + 16) centerBrightAboveBg++
+						}
+					}
+
+					if (manhattan > 38) {
+						diffCount++
+						pieceLumas.push(s.lu)
+						if (isDarkPx) darkCount++
+						if (isCyanTint) cyanDotCount++
+						if (isBrightCore && !isDarkPx) whiteCoreCount++
+					}
+				}
+			}
+
+			let edgeHits = 0
+			let edgePairs = 0
+			for (let gy = 0; gy < gridN; gy++) {
+				for (let gx = 0; gx < gridN; gx++) {
+					const i9 = gy * gridN + gx
+					if (gx + 1 < gridN) {
+						edgePairs++
+						if (Math.abs(gridLuma[i9] - gridLuma[i9 + 1]) >= 26) edgeHits++
+					}
+					if (gy + 1 < gridN) {
+						edgePairs++
+						if (Math.abs(gridLuma[i9] - gridLuma[i9 + gridN]) >= 26) edgeHits++
+					}
+				}
+			}
+
+			const pieceRatio = diffCount / 81
+			const darkRatio = darkCount / 81
+			const whiteRatio = whiteCoreCount / 81
+			const edgeRatio = edgePairs > 0 ? edgeHits / edgePairs : 0
+			const isCyanMoveDotOnly = cyanDotCount >= 3 && darkCount <= 1 && whiteCoreCount <= 2 && pieceRatio < 0.24
+
+			const occupied =
+				!isCyanMoveDotOnly &&
+				(edgeRatio >= 0.14 || (edgeRatio >= 0.10 && pieceRatio >= 0.30)) &&
+				(darkRatio >= 0.10 || whiteRatio >= 0.08 || pieceRatio >= 0.22)
+
+			visOcc[idx] = occupied
+			if (occupied) {
+				pieceLumas.sort((a, b) => a - b)
+				coreLumas.sort((a, b) => a - b)
+				const pMedian = pieceLumas.length > 0 ? pieceLumas[Math.floor(pieceLumas.length / 2)] : 128
+				const coreMedian = coreLumas.length > 0 ? coreLumas[Math.floor(coreLumas.length / 2)] : 128
+				const coreP80 = coreLumas.length > 0 ? coreLumas[Math.floor(((coreLumas.length - 1) * 4) / 5)] : 128
+
+				const isWhite =
+					bgLuma >= 175
+						? coreMedian >= 155 ||
+						  (centerBrightWhite >= 8 && centerSolidDark <= 8 && centerBrightWhite > centerSolidDark) ||
+						  (coreP80 >= 188 && centerSolidDark <= 7)
+						: coreMedian >= 140 ||
+						  pMedian >= 132 ||
+						  (centerBrightAboveBg >= 4 && centerSolidDark <= 9 && centerBrightWhite >= centerSolidDark) ||
+						  (coreP80 >= 180 && centerSolidDark <= 8 && centerBrightAboveBg >= 4) ||
+						  (whiteRatio >= 0.12 && darkRatio < 0.35)
+
+				visWhite[idx] = isWhite
+				visDescriptors[idx] = extractDescriptor(data, w, h, sqLeft, sqTop, cellW, cellH, bgR, bgG, bgB, bgLuma)
+				sigChars.push(isWhite ? "W" : "B")
+			} else {
+				visWhite[idx] = false
+				sigChars.push(".")
+			}
+		}
+	}
+
+	// Detect highlighted last-move / selected squares by comparing against median parity background RGB
+	const baseLight = [medianNum(parityR[0]), medianNum(parityG[0]), medianNum(parityB[0])]
+	const baseDark = [medianNum(parityR[1]), medianNum(parityG[1]), medianNum(parityB[1])]
+	for (let row = 0; row < 8; row++) {
+		for (let col = 0; col < 8; col++) {
+			const idx = row * 8 + col
+			const par = (row + col) & 1
+			const ref = par === 0 ? baseLight : baseDark
+			const diff =
+				Math.abs(sqBgR[idx] - ref[0]) +
+				Math.abs(sqBgG[idx] - ref[1]) +
+				Math.abs(sqBgB[idx] - ref[2])
+			if (diff >= 28 && !visCheck[idx]) {
+				visHighlight[idx] = true
+			}
+		}
+	}
+
+	return {
+		width: w,
+		height: h,
+		gridRect,
+		normRect: {
+			rx: gridRect.left / w,
+			ry: gridRect.top / h,
+			rw: gridRect.width / w,
+			rh: gridRect.height / h,
+		},
+		visOcc,
+		visWhite,
+		visHighlight,
+		visCheck,
+		visDescriptors,
+		visSig: sigChars.join(""),
+	}
+}
+
+export const detectBottomPerspectiveFromSample = (sample: CanvasBoardSample): "White" | "Black" | null => {
+	let topOcc = 0
+	let topWhite = 0
+	let botOcc = 0
+	let botWhite = 0
+	for (let row = 0; row <= 1; row++) {
+		for (let col = 0; col < 8; col++) {
+			const i = row * 8 + col
+			if (sample.visOcc[i]) {
+				topOcc++
+				if (sample.visWhite[i]) topWhite++
+			}
+		}
+	}
+	for (let row = 6; row <= 7; row++) {
+		for (let col = 0; col < 8; col++) {
+			const i = row * 8 + col
+			if (sample.visOcc[i]) {
+				botOcc++
+				if (sample.visWhite[i]) botWhite++
+			}
+		}
+	}
+	if (topOcc >= 6 && botOcc >= 6) {
+		const topFrac = topWhite / topOcc
+		const botFrac = botWhite / botOcc
+		if (botFrac >= 0.65 && topFrac <= 0.35) return "White"
+		if (botFrac <= 0.35 && topFrac >= 0.65) return "Black"
+	}
+
+	// Endgame/midgame fallback: weighted vertical center of mass of White vs Black pieces
+	let wRowSum = 0
+	let wCnt = 0
+	let bRowSum = 0
+	let bCnt = 0
+	for (let row = 0; row < 8; row++) {
+		for (let col = 0; col < 8; col++) {
+			const i = row * 8 + col
+			if (!sample.visOcc[i]) continue
+			if (sample.visWhite[i]) {
+				wRowSum += row
+				wCnt++
+			} else {
+				bRowSum += row
+				bCnt++
+			}
+		}
+	}
+	if (wCnt >= 2 && bCnt >= 2) {
+		const diff = wRowSum / wCnt - bRowSum / bCnt
+		if (diff >= 1.1) return "White"
+		if (diff <= -1.1) return "Black"
+	}
+	return null
+}
+
+/**
+ * Scores a canvas sample against an arbitrary Chess board orientation ("White" or "Black" bottom).
+ */
+export const scoreBoardMatch = (
+	sample: CanvasBoardSample,
+	chess: Chess,
+	perspective: "White" | "Black",
+): { occMismatch: number; colorMismatch: number } => {
+	const board = chess.board()
+	const whiteBottom = perspective === "White"
+	let occMismatch = 0
+	let colorMismatch = 0
+	for (let visRow = 0; visRow < 8; visRow++) {
+		for (let visCol = 0; visCol < 8; visCol++) {
+			const visIdx = visRow * 8 + visCol
+			const fenRow = whiteBottom ? visRow : 7 - visRow
+			const fenCol = whiteBottom ? visCol : 7 - visCol
+			const sq = board[fenRow][fenCol]
+			const expOcc = sq !== null
+			if (sample.visOcc[visIdx] !== expOcc) {
+				occMismatch++
+			} else if (expOcc && sample.visWhite[visIdx] !== (sq.color === "w")) {
+				colorMismatch++
+			}
+		}
+	}
+	return { occMismatch, colorMismatch }
+}
+
+const isStartingLayout = (sample: CanvasBoardSample): "White" | "Black" | null => {
+	for (let row = 2; row <= 5; row++) {
+		for (let col = 0; col < 8; col++) {
+			if (sample.visOcc[row * 8 + col]) return null
+		}
+	}
+	let topOcc = 0
+	let topWhite = 0
+	let botOcc = 0
+	let botWhite = 0
+	for (let row = 0; row <= 1; row++) {
+		for (let col = 0; col < 8; col++) {
+			const i = row * 8 + col
+			if (sample.visOcc[i]) {
+				topOcc++
+				if (sample.visWhite[i]) topWhite++
+			}
+		}
+	}
+	for (let row = 6; row <= 7; row++) {
+		for (let col = 0; col < 8; col++) {
+			const i = row * 8 + col
+			if (sample.visOcc[i]) {
+				botOcc++
+				if (sample.visWhite[i]) botWhite++
+			}
+		}
+	}
+	if (topOcc < 15 || botOcc < 15) return null
+	if (botWhite >= 15 && topWhite <= 1) return "White"
+	if (topWhite >= 15 && botWhite <= 1) return "Black"
+	return null
+}
+
+const fenCoordToVisual = (fenRow: number, fenCol: number, perspective: "White" | "Black"): number =>
+	perspective === "White" ? fenRow * 8 + fenCol : (7 - fenRow) * 8 + (7 - fenCol)
+
+const START_TEMPLATE_KEYS: [number, number, string][] = [
+	[0, 0, "bR"],
+	[0, 1, "bN"],
+	[0, 2, "bB"],
+	[0, 3, "bQ"],
+	[0, 4, "bK"],
+	[0, 5, "bB"],
+	[0, 6, "bN"],
+	[0, 7, "bR"],
+	[1, 0, "bP"],
+	[1, 1, "bP"],
+	[1, 2, "bP"],
+	[1, 3, "bP"],
+	[1, 4, "bP"],
+	[1, 5, "bP"],
+	[1, 6, "bP"],
+	[1, 7, "bP"],
+	[6, 0, "wP"],
+	[6, 1, "wP"],
+	[6, 2, "wP"],
+	[6, 3, "wP"],
+	[6, 4, "wP"],
+	[6, 5, "wP"],
+	[6, 6, "wP"],
+	[6, 7, "wP"],
+	[7, 0, "wR"],
+	[7, 1, "wN"],
+	[7, 2, "wB"],
+	[7, 3, "wQ"],
+	[7, 4, "wK"],
+	[7, 5, "wB"],
+	[7, 6, "wN"],
+	[7, 7, "wR"],
+]
+
+const serializeTemplates = (tpl: LearnedTemplates): string => {
+	const rawPieces: Record<string, number[]> = {}
+	for (const [k, vec] of Object.entries(tpl.pieces)) {
+		rawPieces[k] = Array.from(vec, (v) => Math.round(v * 1000) / 1000)
+	}
+	return JSON.stringify({ host: tpl.host, samplesPerPiece: tpl.samplesPerPiece, pieces: rawPieces })
+}
+
+const deserializeTemplates = (jsonStr: string | null): LearnedTemplates | null => {
+	if (!jsonStr) return null
+	try {
+		const parsed = JSON.parse(jsonStr) as {
+			host?: string
+			samplesPerPiece?: Record<string, number>
+			pieces?: Record<string, number[]>
+		}
+		if (!parsed?.pieces || !parsed.samplesPerPiece) return null
+		const pieces: Record<string, Float32Array> = {}
+		for (const [k, arr] of Object.entries(parsed.pieces)) {
+			if (Array.isArray(arr) && arr.length === DESC_LEN) {
+				pieces[k] = new Float32Array(arr)
+			}
+		}
+		if (Object.keys(pieces).length === 0) return null
+		return { host: parsed.host ?? "", samplesPerPiece: parsed.samplesPerPiece, pieces }
+	} catch {
+		return null
+	}
+}
+
+const descriptorDistance = (a: Float32Array, b: Float32Array): number => {
+	const half = DESC_SIZE * DESC_SIZE
+	let sumFg = 0
+	let sumLuma = 0
+	for (let i = 0; i < half; i++) {
+		const df = a[i] - b[i]
+		const dl = a[half + i] - b[half + i]
+		sumFg += df * df
+		sumLuma += dl * dl
+	}
+	return sumFg * 1.4 + sumLuma * 0.6
+}
+
+/**
+ * Fallback structural shape classifier when no piece template has been learned yet for a square.
+ */
+const heuristicPieceType = (desc: Float32Array, fenRow: number): PieceSymbol => {
+	let mass = 0
+	let topWidth = 0
+	let midWidth = 0
+	let botWidth = 0
+	let leftMass = 0
+	let rightMass = 0
+	let topCenter = 0
+	let crownPeaks = 0
+	for (let y = 0; y < DESC_SIZE; y++) {
+		let rowFg = 0
+		for (let x = 0; x < DESC_SIZE; x++) {
+			const fg = desc[y * DESC_SIZE + x]
+			if (fg > 0.35) {
+				mass++
+				rowFg++
+				if (x < DESC_SIZE / 2) leftMass++
+				else rightMass++
+				if (y <= 2 && x >= 6 && x <= 9) topCenter++
+			}
+		}
+		if (y <= 3) topWidth += rowFg
+		else if (y >= 5 && y <= 10) midWidth += rowFg
+		else if (y >= 11) botWidth += rowFg
+		if (y === 1 || y === 2) {
+			for (let x = 1; x < DESC_SIZE - 1; x++) {
+				const cur = desc[y * DESC_SIZE + x]
+				if (cur > 0.45 && cur >= desc[y * DESC_SIZE + x - 1] && cur >= desc[y * DESC_SIZE + x + 1]) {
+					crownPeaks++
+				}
+			}
+		}
+	}
+	const symDiff = Math.abs(leftMass - rightMass) / Math.max(1, mass)
+	if (mass < 78 && topWidth <= 10 && fenRow >= 1 && fenRow <= 6) return "p"
+	if (symDiff >= 0.17) return "n"
+	if (topWidth >= 24 && crownPeaks >= 3) return "q"
+	if (topWidth >= 20 && midWidth >= 42) return "r"
+	if (topCenter >= 5 && topWidth >= 14) return "k"
+	if (topWidth <= 15 && botWidth >= 20) return "b"
+	return fenRow >= 1 && fenRow <= 6 ? "p" : "q"
+}
+
+export class CanvasBoardTracker {
+	private host: string
+	private chess: Chess
+	private fenHistory: string[] = []
+	private moveCount = 0
+	private perspective: "White" | "Black" = "White"
+	private templates: LearnedTemplates | null = null
+	private cachedGridRect: CanvasGridRect | null = null
+	private cachedDimKey = ""
+	private pendingVisSig = ""
+	private pendingStableFrames = 0
+	private lastCommittedVisSig = ""
+	private prevSample: CanvasBoardSample | null = null
+	private offCanvas: HTMLCanvasElement | null = null
+	private offCtx: CanvasRenderingContext2D | null = null
+	private lastNormRect: CanvasNormRect = { rx: 0, ry: 0, rw: 1, rh: 1 }
+
+	constructor(host = "default") {
+		this.host = host
+		this.chess = new Chess()
+		this.fenHistory = [this.chess.fen()]
+		try {
+			if (typeof localStorage !== "undefined") {
+				this.templates = deserializeTemplates(localStorage.getItem(STORAGE_PREFIX + host))
+			}
+		} catch {
+			this.templates = null
+		}
+	}
+
+	private pushHistoryFen(fen: string) {
+		if (this.fenHistory[this.fenHistory.length - 1] !== fen) {
+			this.fenHistory.push(fen)
+			if (this.fenHistory.length > 10) this.fenHistory.shift()
+		}
+	}
+
+	public setPerspectiveHint(color: "White" | "Black") {
+		if (this.perspective !== color) {
+			this.perspective = color
+			this.lastCommittedVisSig = ""
+			this.pendingVisSig = ""
+			this.pendingStableFrames = 0
+		}
+	}
+
+	public resetGridCache() {
+		this.cachedGridRect = null
+		this.cachedDimKey = ""
+	}
+
+	public getLastNormRect(): CanvasNormRect {
+		return this.lastNormRect
+	}
+
+	public snapshotCanvas(canvas: HTMLCanvasElement): { data: Uint8ClampedArray; w: number; h: number } | null {
+		const cw = canvas.width
+		const ch = canvas.height
+		if (cw < 64 || ch < 64) return null
+		try {
+			// Normalize into a crisp 256x256 offscreen 2D buffer (works for both 2D & WebGL canvases and avoids slow GPU readback).
+			const doc = canvas.ownerDocument ?? document
+			if (!this.offCanvas) {
+				this.offCanvas = doc.createElement("canvas")
+				this.offCanvas.width = 256
+				this.offCanvas.height = 256
+				this.offCtx = this.offCanvas.getContext("2d", { willReadFrequently: true })
+			}
+			if (this.offCtx) {
+				this.offCtx.clearRect(0, 0, 256, 256)
+				this.offCtx.drawImage(canvas, 0, 0, 256, 256)
+				const img = this.offCtx.getImageData(0, 0, 256, 256)
+				return { data: img.data, w: 256, h: 256 }
+			}
+		} catch {
+			// Fall back to direct 2D context read below
+		}
+		try {
+			const ctx = canvas.getContext("2d", { willReadFrequently: true }) ?? canvas.getContext("2d")
+			if (!ctx) return null
+			const img = ctx.getImageData(0, 0, cw, ch)
+			return { data: img.data, w: cw, h: ch }
+		} catch {
+			return null
+		}
+	}
+
+	/**
+	 * Teaches the tracker the site's exact piece silhouettes from any visible position matching `chess`
+	 * (especially Move 0, where every piece type K/Q/R/B/N/P is present).
+	 */
+	public learnTemplatesFromPosition(sample: CanvasBoardSample, chess: Chess, perspective: "White" | "Black") {
+		if (!this.templates) {
+			this.templates = { host: this.host, pieces: {}, samplesPerPiece: {} }
+		}
+		const board = chess.board()
+		let updated = false
+		for (let fenRow = 0; fenRow < 8; fenRow++) {
+			for (let fenCol = 0; fenCol < 8; fenCol++) {
+				const sq = board[fenRow][fenCol]
+				if (!sq) continue
+				const visIdx = fenCoordToVisual(fenRow, fenCol, perspective)
+				const desc = sample.visDescriptors[visIdx]
+				if (!desc) continue
+				const key = `${sq.color}${sq.type.toUpperCase()}`
+				const prev = this.templates.pieces[key]
+				const count = this.templates.samplesPerPiece[key] ?? 0
+				if (!prev || count === 0) {
+					this.templates.pieces[key] = new Float32Array(desc)
+					this.templates.samplesPerPiece[key] = 1
+					updated = true
+				} else if (count < 24) {
+					const weight = 1 / (count + 1)
+					const inv = 1 - weight
+					for (let i = 0; i < DESC_LEN; i++) {
+						prev[i] = prev[i] * inv + desc[i] * weight
+					}
+					this.templates.samplesPerPiece[key] = count + 1
+					updated = true
+				}
+			}
+		}
+		if (updated) {
+			try {
+				if (typeof localStorage !== "undefined") {
+					localStorage.setItem(STORAGE_PREFIX + this.host, serializeTemplates(this.templates))
+				}
+			} catch {
+				// Ignore private-mode storage limits
+			}
+		}
+	}
+
+	private learnStartTemplates(sample: CanvasBoardSample, perspective: "White" | "Black") {
+		if (!this.templates) {
+			this.templates = { host: this.host, pieces: {}, samplesPerPiece: {} }
+		}
+		const accum: Record<string, { vec: Float32Array; n: number }> = {}
+		for (const [fenRow, fenCol, key] of START_TEMPLATE_KEYS) {
+			const visIdx = fenCoordToVisual(fenRow, fenCol, perspective)
+			const desc = sample.visDescriptors[visIdx]
+			if (!desc) continue
+			let slot = accum[key]
+			if (!slot) {
+				slot = { vec: new Float32Array(DESC_LEN), n: 0 }
+				accum[key] = slot
+			}
+			for (let i = 0; i < DESC_LEN; i++) slot.vec[i] += desc[i]
+			slot.n++
+		}
+		for (const [key, { vec, n }] of Object.entries(accum)) {
+			if (n <= 0) continue
+			for (let i = 0; i < DESC_LEN; i++) vec[i] /= n
+			this.templates.pieces[key] = vec
+			this.templates.samplesPerPiece[key] = n
+		}
+		try {
+			if (typeof localStorage !== "undefined") {
+				localStorage.setItem(STORAGE_PREFIX + this.host, serializeTemplates(this.templates))
+			}
+		} catch {
+			// Ignore storage quota errors
+		}
+	}
+
+	private findMatchingPlySequence(
+		baseFen: string,
+		sample: CanvasBoardSample,
+		perspective: "White" | "Black",
+		maxDepth: number,
+	): { fen: string; plies: number } | null {
+		const startChess = new Chess()
+		try {
+			startChess.load(baseFen)
+		} catch {
+			return null
+		}
+		const m0 = scoreBoardMatch(sample, startChess, perspective)
+		if (m0.occMismatch === 0 && m0.colorMismatch === 0) {
+			return { fen: startChess.fen(), plies: 0 }
+		}
+
+		const whiteBottom = perspective === "White"
+		const collectMismatchSquares = (ch: Chess): Set<string> => {
+			const s = new Set<string>()
+			const b = ch.board()
+			for (let vr = 0; vr < 8; vr++) {
+				for (let vc = 0; vc < 8; vc++) {
+					const vi = vr * 8 + vc
+					const fr = whiteBottom ? vr : 7 - vr
+					const fc = whiteBottom ? vc : 7 - vc
+					const p = b[fr][fc]
+					const expOcc = p !== null
+					if (sample.visOcc[vi] !== expOcc || (expOcc && sample.visWhite[vi] !== (p.color === "w"))) {
+						s.add(`${String.fromCharCode(97 + fc)}${8 - fr}`)
+					}
+				}
+			}
+			return s
+		}
+
+		const targetMismatches = collectMismatchSquares(startChess)
+
+		// Helper DFS up to depth 1..maxDepth prioritized by touched mismatched squares
+		const dfs = (ch: Chess, depthLeft: number, totalPlies: number): string | null => {
+			const moves = ch.moves({ verbose: true })
+			const prioritized =
+				depthLeft === 1 || totalPlies >= 3
+					? moves.filter((m) => targetMismatches.has(m.from) || targetMismatches.has(m.to))
+					: moves
+			const list = (prioritized.length > 0 ? prioritized : moves).slice(0, totalPlies >= 3 ? 20 : 48)
+
+			for (const mv of list) {
+				if (mv.promotion && mv.promotion !== "q") continue
+				const applied = ch.move(mv)
+				if (!applied) continue
+				if (depthLeft === 1) {
+					const sc = scoreBoardMatch(sample, ch, perspective)
+					if (sc.occMismatch === 0 && sc.colorMismatch === 0) {
+						return ch.fen()
+					}
+				} else {
+					const found = dfs(ch, depthLeft - 1, totalPlies)
+					if (found) return found
+				}
+				ch.undo()
+			}
+			return null
+		}
+
+		for (let d = 1; d <= maxDepth; d++) {
+			const clone = new Chess()
+			clone.load(baseFen)
+			const foundFen = dfs(clone, d, d)
+			if (foundFen) return { fen: foundFen, plies: d }
+		}
+
+		// Allow 1 noisy color square fallback only on 1-ply / 2-ply exact occupancy matches
+		for (const d of [1, 2]) {
+			const clone = new Chess()
+			clone.load(baseFen)
+			const moves = clone.moves({ verbose: true })
+			if (d === 1) {
+				for (const mv of moves) {
+					if (mv.promotion && mv.promotion !== "q") continue
+					clone.move(mv)
+					const sc = scoreBoardMatch(sample, clone, perspective)
+					if (sc.occMismatch === 0 && sc.colorMismatch <= 1) {
+						return { fen: clone.fen(), plies: 1 }
+					}
+					clone.undo()
+				}
+			}
+		}
+
+		return null
+	}
+
+	private inferTurnFromSample(
+		sample: CanvasBoardSample,
+		perspective: "White" | "Black",
+		timelineTurn: Color | null,
+		boardMatrix: ({ type: PieceSymbol; color: Color } | null)[][],
+	): Color {
+		// 1. Compare pixel changes from previous stable canvas frame
+		if (this.prevSample && this.prevSample.visSig !== sample.visSig) {
+			let wMoved = 0
+			let bMoved = 0
+			for (let i = 0; i < 64; i++) {
+				if (this.prevSample.visOcc[i] !== sample.visOcc[i] || this.prevSample.visWhite[i] !== sample.visWhite[i]) {
+					if (!this.prevSample.visOcc[i] && sample.visOcc[i]) {
+						if (sample.visWhite[i]) wMoved++
+						else bMoved++
+					} else if (this.prevSample.visOcc[i] && sample.visOcc[i] && this.prevSample.visWhite[i] !== sample.visWhite[i]) {
+						if (sample.visWhite[i]) wMoved++
+						else bMoved++
+					}
+				}
+			}
+			if (wMoved > 0 && bMoved === 0) return "b"
+			if (bMoved > 0 && wMoved === 0) return "w"
+		}
+
+		// 2. Highlighted square containing a piece (ChessPoint highlights last-move destination!)
+		const hlColors = new Set<Color>()
+		for (let vr = 0; vr < 8; vr++) {
+			for (let vc = 0; vc < 8; vc++) {
+				const vi = vr * 8 + vc
+				if (sample.visHighlight[vi] && sample.visOcc[vi]) {
+					hlColors.add(sample.visWhite[vi] ? "w" : "b")
+				}
+			}
+		}
+		if (hlColors.size === 1) {
+			return hlColors.has("w") ? "b" : "w"
+		}
+
+		// 3. Red check square on canvas -> the checked King's side MUST move!
+		for (let vr = 0; vr < 8; vr++) {
+			for (let vc = 0; vc < 8; vc++) {
+				const vi = vr * 8 + vc
+				if (sample.visCheck[vi] && sample.visOcc[vi]) {
+					return sample.visWhite[vi] ? "w" : "b"
+				}
+			}
+		}
+
+		// 4. Move Timeline hint if consistent
+		if (timelineTurn) return timelineTurn
+
+		// 5. Check legality via chess.js: if one side is in check, that side is to move
+		const buildFenWithTurn = (t: Color): string => {
+			let rows = ""
+			for (let r = 0; r < 8; r++) {
+				if (r > 0) rows += "/"
+				let emp = 0
+				for (let c = 0; c < 8; c++) {
+					const p = boardMatrix[r][c]
+					if (!p) emp++
+					else {
+						if (emp > 0) {
+							rows += String(emp)
+							emp = 0
+						}
+						rows += p.color === "w" ? p.type.toUpperCase() : p.type
+					}
+				}
+				if (emp > 0) rows += String(emp)
+			}
+			const kW = boardMatrix[7][4]?.type === "k" && boardMatrix[7][4]?.color === "w"
+			const kB = boardMatrix[0][4]?.type === "k" && boardMatrix[0][4]?.color === "b"
+			let castling = ""
+			if (kW && boardMatrix[7][7]?.type === "r" && boardMatrix[7][7]?.color === "w") castling += "K"
+			if (kW && boardMatrix[7][0]?.type === "r" && boardMatrix[7][0]?.color === "w") castling += "Q"
+			if (kB && boardMatrix[0][7]?.type === "r" && boardMatrix[0][7]?.color === "b") castling += "k"
+			if (kB && boardMatrix[0][0]?.type === "r" && boardMatrix[0][0]?.color === "b") castling += "q"
+			return `${rows} ${t} ${castling || "-"} - 0 1`
+		}
+		const probeW = new Chess()
+		try {
+			probeW.load(buildFenWithTurn("w"))
+			if (probeW.inCheck()) return "w"
+		} catch {
+			return "b"
+		}
+		const probeB = new Chess()
+		try {
+			probeB.load(buildFenWithTurn("b"))
+			if (probeB.inCheck()) return "b"
+		} catch {
+			return "w"
+		}
+		return this.chess.turn()
+	}
+
+	private reconstructBoardFromPixels(
+		sample: CanvasBoardSample,
+		perspective: "White" | "Black",
+		timelineTurn: Color | null,
+	): Chess | null {
+		const whiteBottom = perspective === "White"
+		const matrix: ({ type: PieceSymbol; color: Color } | null)[][] = Array.from({ length: 8 }, () =>
+			new Array(8).fill(null),
+		)
+
+		let bestWKing: { r: number; c: number; score: number } | null = null
+		let bestBKing: { r: number; c: number; score: number } | null = null
+
+		const tpl = this.templates
+		for (let fenRow = 0; fenRow < 8; fenRow++) {
+			for (let fenCol = 0; fenCol < 8; fenCol++) {
+				const visIdx = fenCoordToVisual(fenRow, fenCol, perspective)
+				if (!sample.visOcc[visIdx]) continue
+				const color: Color = sample.visWhite[visIdx] ? "w" : "b"
+				const desc = sample.visDescriptors[visIdx]
+				let chosen: PieceSymbol = "p"
+
+				if (desc && tpl) {
+					const types: PieceSymbol[] = fenRow === 0 || fenRow === 7 ? ["k", "q", "r", "b", "n"] : ["p", "n", "b", "r", "q", "k"]
+					let bestDist = Infinity
+					let kingDist = Infinity
+					for (const t of types) {
+						const vec = tpl.pieces[`${color}${t.toUpperCase()}`]
+						if (!vec) continue
+						const d = descriptorDistance(desc, vec)
+						if (t === "k") kingDist = d
+						if (d < bestDist) {
+							bestDist = d
+							chosen = t
+						}
+					}
+					if (bestDist === Infinity) {
+						chosen = heuristicPieceType(desc, fenRow)
+					} else {
+						if (color === "w" && (!bestWKing || kingDist < bestWKing.score)) {
+							bestWKing = { r: fenRow, c: fenCol, score: kingDist }
+						} else if (color === "b" && (!bestBKing || kingDist < bestBKing.score)) {
+							bestBKing = { r: fenRow, c: fenCol, score: kingDist }
+						}
+					}
+				} else if (desc) {
+					chosen = heuristicPieceType(desc, fenRow)
+				}
+
+				if ((fenRow === 0 || fenRow === 7) && chosen === "p") {
+					chosen = "q"
+				}
+				matrix[fenRow][fenCol] = { type: chosen, color }
+			}
+		}
+
+		// Ensure exactly one White King and one Black King
+		const fixKingCount = (color: Color, bestCandidate: { r: number; c: number; score: number } | null) => {
+			const kings: { r: number; c: number }[] = []
+			for (let r = 0; r < 8; r++) {
+				for (let c = 0; c < 8; c++) {
+					const cell = matrix[r][c]
+					if (cell && cell.color === color && cell.type === "k") kings.push({ r, c })
+				}
+			}
+			if (kings.length === 0) {
+				if (bestCandidate && matrix[bestCandidate.r][bestCandidate.c]?.color === color) {
+					matrix[bestCandidate.r][bestCandidate.c] = { type: "k", color }
+				} else {
+					const backRow = color === "w" ? 7 : 0
+					for (const prefCol of [4, 6, 2, 3, 5, 1, 7, 0]) {
+						if (matrix[backRow][prefCol]?.color === color) {
+							matrix[backRow][prefCol] = { type: "k", color }
+							return
+						}
+					}
+				}
+			} else if (kings.length > 1) {
+				const keepR = bestCandidate?.r ?? kings[0].r
+				const keepC = bestCandidate?.c ?? kings[0].c
+				for (const k of kings) {
+					if (k.r !== keepR || k.c !== keepC) {
+						matrix[k.r][k.c] = { type: "q", color }
+					}
+				}
+			}
+		}
+		fixKingCount("w", bestWKing)
+		fixKingCount("b", bestBKing)
+
+		const turn = this.inferTurnFromSample(sample, perspective, timelineTurn, matrix)
+		const buildFen = (t: Color): string => {
+			let rows = ""
+			for (let r = 0; r < 8; r++) {
+				if (r > 0) rows += "/"
+				let emp = 0
+				for (let c = 0; c < 8; c++) {
+					const p = matrix[r][c]
+					if (!p) emp++
+					else {
+						if (emp > 0) {
+							rows += String(emp)
+							emp = 0
+						}
+						rows += p.color === "w" ? p.type.toUpperCase() : p.type
+					}
+				}
+				if (emp > 0) rows += String(emp)
+			}
+			const kW = matrix[7][4]?.type === "k" && matrix[7][4]?.color === "w"
+			const kB = matrix[0][4]?.type === "k" && matrix[0][4]?.color === "b"
+			let castling = ""
+			if (kW && matrix[7][7]?.type === "r" && matrix[7][7]?.color === "w") castling += "K"
+			if (kW && matrix[7][0]?.type === "r" && matrix[7][0]?.color === "w") castling += "Q"
+			if (kB && matrix[0][7]?.type === "r" && matrix[0][7]?.color === "b") castling += "k"
+			if (kB && matrix[0][0]?.type === "r" && matrix[0][0]?.color === "b") castling += "q"
+			return `${rows} ${t} ${castling || "-"} - 0 ${Math.max(1, Math.floor(this.moveCount / 2) + 1)}`
+		}
+
+		// Try chosen turn first, then opposite turn if non-moving king would be left in check
+		for (const candTurn of [turn, turn === "w" ? "b" : "w"] as Color[]) {
+			const fen = buildFen(candTurn)
+			const ch = new Chess()
+			try {
+				ch.load(fen)
+				if (ch.turn() === candTurn) {
+					return ch
+				}
+			} catch {
+				// Invalid chess position with this turn — try alternate turn
+			}
+		}
+		void whiteBottom
+		return null
+	}
+
+	/**
+	 * Main per-frame update. Fuses clean <canvas> pixels with optional Move Timeline hints:
+	 * 1. Auto-detects board inner grid and White/Black orientation
+	 * 2. Learns exact piece templates on Move 0 and during tracked moves
+	 * 3. Bridges 1..4 ply fast moves cleanly; self-heals via history rollback
+	 * 4. Cross-checks Move Timeline FEN against live <canvas> pixels so stale/phantom DOM text never desyncs
+	 * 5. Falls back to full 64-square pixel reconstruction if ever jumped mid-game (NEVER gets stuck!)
+	 */
+	public syncFromPixels(
+		data: Uint8ClampedArray,
+		w: number,
+		h: number,
+		timelineHint?: { fen: string; moveCount: number; turn: Color } | null,
+		requireStability = true,
+	): CanvasTrackerResult | null {
+		const dimKey = `${w}x${h}`
+		if (dimKey !== this.cachedDimKey) {
+			this.cachedGridRect = detectCanvasInnerGrid(data, w, h)
+			this.cachedDimKey = dimKey
+		}
+		const sample = analyzeCanvasPixels(data, w, h, this.cachedGridRect)
+		this.lastNormRect = sample.normRect
+
+		if (requireStability) {
+			if (sample.visSig === this.pendingVisSig) {
+				this.pendingStableFrames++
+			} else {
+				this.pendingVisSig = sample.visSig
+				this.pendingStableFrames = 1
+			}
+			// Require 2 identical frames (~75ms) on board changes, or emit immediately if nothing changed and we have state
+			if (this.pendingStableFrames < 2 && this.lastCommittedVisSig !== "") {
+				return {
+					chess: new Chess(this.chess.fen()),
+					fen: this.chess.fen(),
+					moveCount: this.moveCount,
+					perspective: this.perspective,
+					normRect: sample.normRect,
+					source: "canvas_track",
+					sig: `canvas|${this.moveCount}|${this.chess.fen()}`,
+				}
+			}
+		}
+
+		// Update perspective when clearly observable (start position or strong rank mass separation)
+		const startOrient = isStartingLayout(sample)
+		if (startOrient) {
+			this.perspective = startOrient
+			this.learnStartTemplates(sample, startOrient)
+			this.chess = new Chess()
+			this.fenHistory = [this.chess.fen()]
+			this.moveCount = 0
+			this.lastCommittedVisSig = sample.visSig
+			this.prevSample = sample
+			const fen = this.chess.fen()
+			return {
+				chess: new Chess(fen),
+				fen,
+				moveCount: 0,
+				perspective: startOrient,
+				normRect: sample.normRect,
+				source: "canvas_track",
+				sig: `canvas|0|${fen}`,
+			}
+		}
+
+		const detectedOrient = detectBottomPerspectiveFromSample(sample)
+		if (detectedOrient) {
+			const curScore = scoreBoardMatch(sample, this.chess, this.perspective)
+			const flippedScore = scoreBoardMatch(sample, this.chess, detectedOrient)
+			if (
+				detectedOrient !== this.perspective &&
+				flippedScore.occMismatch + flippedScore.colorMismatch + 2 < curScore.occMismatch + curScore.colorMismatch
+			) {
+				this.perspective = detectedOrient
+			}
+		}
+
+		// 1. If Move Timeline gave a candidate FEN, accept it ONLY IF it matches live <canvas> occupancy cleanly!
+		if (timelineHint) {
+			try {
+				const tlChess = new Chess()
+				tlChess.load(timelineHint.fen)
+				const sc = scoreBoardMatch(sample, tlChess, this.perspective)
+				if (sc.occMismatch === 0 && sc.colorMismatch <= 1) {
+					this.chess = tlChess
+					this.moveCount = Math.max(this.moveCount, timelineHint.moveCount)
+					this.pushHistoryFen(tlChess.fen())
+					this.learnTemplatesFromPosition(sample, tlChess, this.perspective)
+					this.lastCommittedVisSig = sample.visSig
+					this.prevSample = sample
+					const fen = tlChess.fen()
+					return {
+						chess: tlChess,
+						fen,
+						moveCount: this.moveCount,
+						perspective: this.perspective,
+						normRect: sample.normRect,
+						source: "canvas_timeline",
+						sig: `canvas|${this.moveCount}|${fen}`,
+					}
+				}
+			} catch {
+				// Ignore invalid timeline FEN
+			}
+		}
+
+		// 2. Check if our already-tracked chess position matches the live canvas pixels
+		const curScore = scoreBoardMatch(sample, this.chess, this.perspective)
+		if (curScore.occMismatch === 0 && curScore.colorMismatch === 0) {
+			this.pushHistoryFen(this.chess.fen())
+			this.learnTemplatesFromPosition(sample, this.chess, this.perspective)
+			this.lastCommittedVisSig = sample.visSig
+			this.prevSample = sample
+			const fen = this.chess.fen()
+			return {
+				chess: new Chess(fen),
+				fen,
+				moveCount: this.moveCount,
+				perspective: this.perspective,
+				normRect: sample.normRect,
+				source: "canvas_track",
+				sig: `canvas|${this.moveCount}|${fen}`,
+			}
+		}
+
+		// 3. Try 1..3 ply legal bridge from current tracked position
+		const bridged = this.findMatchingPlySequence(this.chess.fen(), sample, this.perspective, 3)
+		if (bridged) {
+			const nextChess = new Chess()
+			nextChess.load(bridged.fen)
+			this.chess = nextChess
+			this.moveCount += bridged.plies
+			this.pushHistoryFen(nextChess.fen())
+			this.learnTemplatesFromPosition(sample, nextChess, this.perspective)
+			this.lastCommittedVisSig = sample.visSig
+			this.prevSample = sample
+			const fen = nextChess.fen()
+			return {
+				chess: nextChess,
+				fen,
+				moveCount: this.moveCount,
+				perspective: this.perspective,
+				normRect: sample.normRect,
+				source: "canvas_track",
+				sig: `canvas|${this.moveCount}|${fen}`,
+			}
+		}
+
+		// 3b. Self-heal by rolling back 1..4 recent tracked positions + replaying 1..2 plies
+		if (this.fenHistory.length > 1) {
+			const maxBack = Math.min(4, this.fenHistory.length - 1)
+			for (let back = 1; back <= maxBack; back++) {
+				const prevFen = this.fenHistory[this.fenHistory.length - 1 - back]
+				const healed = this.findMatchingPlySequence(prevFen, sample, this.perspective, 2)
+				if (healed) {
+					const nextChess = new Chess()
+					nextChess.load(healed.fen)
+					this.chess = nextChess
+					this.fenHistory = this.fenHistory.slice(0, this.fenHistory.length - back)
+					this.pushHistoryFen(nextChess.fen())
+					this.moveCount = Math.max(0, this.moveCount - back + healed.plies)
+					this.learnTemplatesFromPosition(sample, nextChess, this.perspective)
+					this.lastCommittedVisSig = sample.visSig
+					this.prevSample = sample
+					const fen = nextChess.fen()
+					return {
+						chess: nextChess,
+						fen,
+						moveCount: this.moveCount,
+						perspective: this.perspective,
+						normRect: sample.normRect,
+						source: "canvas_track",
+						sig: `canvas|${this.moveCount}|${fen}`,
+					}
+				}
+			}
+		}
+
+		// 4. Reconstruct full board position directly from <canvas> piece templates & silhouettes!
+		const reconstructed = this.reconstructBoardFromPixels(sample, this.perspective, timelineHint?.turn ?? null)
+		if (reconstructed) {
+			this.chess = reconstructed
+			if (timelineHint && timelineHint.moveCount > this.moveCount) {
+				this.moveCount = timelineHint.moveCount
+			} else {
+				this.moveCount++
+			}
+			this.pushHistoryFen(reconstructed.fen())
+			this.lastCommittedVisSig = sample.visSig
+			this.prevSample = sample
+			const fen = reconstructed.fen()
+			return {
+				chess: reconstructed,
+				fen,
+				moveCount: this.moveCount,
+				perspective: this.perspective,
+				normRect: sample.normRect,
+				source: "canvas_reconstruct",
+				sig: `canvas|${this.moveCount}|${fen}`,
+			}
+		}
+
+		return null
+	}
+
+	public syncFromCanvas(
+		canvas: HTMLCanvasElement,
+		timelineHint?: { fen: string; moveCount: number; turn: Color } | null,
+	): CanvasTrackerResult | null {
+		const snap = this.snapshotCanvas(canvas)
+		if (!snap) return null
+		return this.syncFromPixels(snap.data, snap.w, snap.h, timelineHint, true)
+	}
+}

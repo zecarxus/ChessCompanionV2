@@ -252,6 +252,15 @@ class ChessState {
 			history.addAll(backupHist)
 		}
 
+		// 5. Color-strict 4-ply catchup (bridges 2 missed full turns when panel was open or animating fast)
+		if (baseOccMismatch in 1..14 || baseColorMismatch >= 2) {
+			val match4 = search4Ply(occ, isWhite, ignoreMask, baseScore)
+			if (match4 != null) {
+				for (m in match4) applyMove(m.first, m.second)
+				return match4.map { "${it.first}${it.second}" }
+			}
+		}
+
 		// Intentionally do NOT apply speculative fallback moves — corrupted state causes permanent desync.
 		return emptyList()
 	}
@@ -335,6 +344,55 @@ class ChessState {
 			restoreTemp(savedFen, savedHist)
 		}
 		return bestTriple
+	}
+
+	private fun search4Ply(
+		occ: BooleanArray,
+		isWhite: BooleanArray,
+		ignoreMask: BooleanArray,
+		baseScore: Int,
+	): List<Pair<String, String>>? {
+		val savedFen = toFen()
+		val savedHist = history.size
+		val mismatched = collectMismatchedSquares(occ, isWhite, ignoreMask)
+		if (mismatched.isEmpty()) return null
+
+		val moves1 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
+		for (m1 in moves1.take(14)) {
+			if (!applyMove(m1.first, m1.second)) continue
+			val fen1 = toFen()
+			val hist1 = history.size
+			val moves2 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
+			for (m2 in moves2.take(14)) {
+				if (!applyMove(m2.first, m2.second)) continue
+				val fen2 = toFen()
+				val hist2 = history.size
+				val moves3 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
+				for (m3 in moves3.take(14)) {
+					if (!applyMove(m3.first, m3.second)) continue
+					val fen3 = toFen()
+					val hist3 = history.size
+					val turn4White = turn == 'w'
+					val moves4 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
+					for (m4 in moves4.take(14)) {
+						if (!isDestColorValid(m4.second, turn4White, occ, isWhite, ignoreMask)) continue
+						if (!applyMove(m4.first, m4.second)) continue
+						val o = countOccMismatch(occ, ignoreMask)
+						val c = countColorMismatch(occ, isWhite, ignoreMask)
+						val s = occupancyScore(occ, isWhite, ignoreMask)
+						restoreTemp(fen3, hist3)
+						if (o == 0 && c == 0 && s < baseScore) {
+							restoreTemp(savedFen, savedHist)
+							return listOf(m1, m2, m3, m4)
+						}
+					}
+					restoreTemp(fen2, hist2)
+				}
+				restoreTemp(fen1, hist1)
+			}
+			restoreTemp(savedFen, savedHist)
+		}
+		return null
 	}
 
 	private fun match1Or2PlyExact(
