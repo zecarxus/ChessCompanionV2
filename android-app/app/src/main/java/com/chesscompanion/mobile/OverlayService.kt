@@ -72,8 +72,10 @@ class OverlayService : Service() {
 	private var arrowOverlay: ArrowOverlayView? = null
 	private var calibrationView: CalibrationOverlayView? = null
 	private var bubbleView: TextView? = null
+	private var quickColorView: TextView? = null
 	private var panelView: LinearLayout? = null
 	private lateinit var bubbleParams: WindowManager.LayoutParams
+	private lateinit var quickColorParams: WindowManager.LayoutParams
 	private lateinit var panelParams: WindowManager.LayoutParams
 
 	private val settings = OverlaySettings()
@@ -101,6 +103,8 @@ class OverlayService : Service() {
 	private var startBtn: Button? = null
 	private var hideArrowsBtn: Button? = null
 	private var fenInputView: EditText? = null
+	private var whiteBtn: Button? = null
+	private var blackBtn: Button? = null
 
 	private fun dp(v: Float): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -211,6 +215,13 @@ class OverlayService : Service() {
 				windowManager.updateViewLayout(bubble, bubbleParams)
 			} catch (_: Exception) {}
 		}
+		quickColorView?.let { qc ->
+			quickColorParams.x = (bubbleParams.x + dp(56f)).coerceIn(0, (metrics.widthPixels - qc.width).coerceAtLeast(0))
+			quickColorParams.y = bubbleParams.y + dp(4f)
+			try {
+				windowManager.updateViewLayout(qc, quickColorParams)
+			} catch (_: Exception) {}
+		}
 	}
 
 	override fun onBind(intent: Intent?): IBinder? = null
@@ -224,6 +235,7 @@ class OverlayService : Service() {
 		removeSafely(arrowOverlay)
 		removeSafely(calibrationView)
 		removeSafely(bubbleView)
+		removeSafely(quickColorView)
 		removeSafely(panelView)
 	}
 
@@ -346,6 +358,33 @@ class OverlayService : Service() {
 		bubbleView = bubble
 		windowManager.addView(bubble, bubbleParams)
 
+		// 2b. Floating 1-tap W / B quick-switch chip beside CC bubble (no menu needed in blitz games!)
+		val quickColorSize = dp(42f)
+		val quickColor = TextView(this).apply {
+			textSize = 13f
+			gravity = Gravity.CENTER
+			elevation = dp(6f).toFloat()
+			alpha = 0.96f
+		}
+		quickColorParams = WindowManager.LayoutParams(
+			quickColorSize,
+			quickColorSize,
+			overlayWindowType(),
+			WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+			PixelFormat.TRANSLUCENT,
+		).apply {
+			gravity = Gravity.TOP or Gravity.START
+			x = dp(68f)
+			y = dp(80f)
+		}
+		attachDragAndClick(quickColor, quickColorParams) {
+			val next = if (settings.sideColor == SideColor.WHITE) SideColor.BLACK else SideColor.WHITE
+			applySideColorSelection(next, fromAuto = false)
+		}
+		quickColorView = quickColor
+		windowManager.addView(quickColor, quickColorParams)
+		updateQuickColorUi()
+
 		// 3. Draggable expandable control panel (initialize panelParams BEFORE buildControlPanel!)
 		val panelWidth = (metrics.widthPixels * 0.88f).toInt().coerceAtMost(dp(340f))
 		panelParams = WindowManager.LayoutParams(
@@ -445,6 +484,11 @@ class OverlayService : Service() {
 					statusText?.text = "Watching screen for a chessboard..."
 				}
 			},
+			onOrientationDetected = { detectedSide ->
+				serviceScope.launch {
+					applySideColorSelection(detectedSide, fromAuto = true)
+				}
+			},
 		).also {
 			it.setOrientation(settings.sideColor)
 			pushOverlayExclusionRects()
@@ -469,10 +513,53 @@ class OverlayService : Service() {
 		)
 	}
 
+	private fun RectF.unionOrNull(other: RectF?): RectF? {
+		if (other == null) return this
+		return RectF(
+			minOf(left, other.left),
+			minOf(top, other.top),
+			maxOf(right, other.right),
+			maxOf(bottom, other.bottom),
+		)
+	}
+
 	private fun pushOverlayExclusionRects(settleDelayMs: Long = 0L) {
-		val bubbleRect = getViewScreenRect(bubbleView)
+		val bubbleRect = getViewScreenRect(bubbleView)?.unionOrNull(getViewScreenRect(quickColorView)) ?: getViewScreenRect(quickColorView)
 		val panelRect = getViewScreenRect(panelView)
 		scanner?.setOverlayExclusionRects(bubbleRect, panelRect, settleDelayMs)
+	}
+
+	private fun updateQuickColorUi() {
+		val isBlack = settings.sideColor == SideColor.BLACK
+		quickColorView?.text = if (isBlack) "B" else "W"
+		quickColorView?.setTextColor(if (isBlack) Color.WHITE else Color.rgb(17, 19, 21))
+		quickColorView?.background = circleBg(
+			if (isBlack) Color.rgb(31, 36, 43) else Color.rgb(243, 244, 246),
+		)
+		whiteBtn?.background = roundedBg(if (!isBlack) Color.rgb(16, 185, 129) else Color.rgb(46, 51, 58), 7f)
+		whiteBtn?.setTextColor(if (!isBlack) Color.rgb(11, 13, 16) else Color.WHITE)
+		blackBtn?.background = roundedBg(if (isBlack) Color.rgb(16, 185, 129) else Color.rgb(46, 51, 58), 7f)
+		blackBtn?.setTextColor(if (isBlack) Color.rgb(11, 13, 16) else Color.WHITE)
+	}
+
+	private fun applySideColorSelection(color: SideColor, fromAuto: Boolean) {
+		if (settings.sideColor == color && fromAuto) return
+		settings.sideColor = color
+		colorText?.text = "Current color: ${color.label}"
+		scanner?.setOrientation(color)
+		savePrefs()
+		updateQuickColorUi()
+		statusText?.text = if (fromAuto) {
+			"Auto-detected ${color.label} at bottom."
+		} else {
+			"Switched to ${color.label}."
+		}
+		analyzingFen = null
+		if (isScanning) {
+			evaluateIfMyTurn(chessState.toFen())
+		} else {
+			redrawArrows()
+		}
 	}
 
 	private fun updateBubbleState(active: Boolean, outOfSync: Boolean = false) {
@@ -591,24 +678,12 @@ class OverlayService : Service() {
 		// Perspective color
 		colorText = label("Current color: ${settings.sideColor.label}")
 		root.addView(colorText)
-		root.addView(
-			row(
-				smallButton("White") {
-					settings.sideColor = SideColor.WHITE
-					colorText?.text = "Current color: ${settings.sideColor.label}"
-					scanner?.setOrientation(settings.sideColor)
-					savePrefs()
-					if (isScanning) evaluateIfMyTurn(chessState.toFen()) else redrawArrows()
-				},
-				smallButton("Black") {
-					settings.sideColor = SideColor.BLACK
-					colorText?.text = "Current color: ${settings.sideColor.label}"
-					scanner?.setOrientation(settings.sideColor)
-					savePrefs()
-					if (isScanning) evaluateIfMyTurn(chessState.toFen()) else redrawArrows()
-				},
-			),
-		)
+		val wBtn = smallButton("White") { applySideColorSelection(SideColor.WHITE, fromAuto = false) }
+		val bBtn = smallButton("Black") { applySideColorSelection(SideColor.BLACK, fromAuto = false) }
+		whiteBtn = wBtn
+		blackBtn = bBtn
+		root.addView(row(wBtn, bBtn))
+		updateQuickColorUi()
 
 		// Multi lines stepper + Overlay toggle
 		multiLineText = label("Multi lines: ${settings.multiLines}")
@@ -763,6 +838,7 @@ class OverlayService : Service() {
 					lastScreenOcc = null
 					lastScreenWhite = null
 					lastScreenIgnore = null
+					scanner?.resetAutoOrientation()
 					updateBubbleState(active = isScanning, outOfSync = false)
 					fenInput.setText(chessState.toFen())
 					statusText?.text = "Reset to start position."
@@ -1033,10 +1109,24 @@ class OverlayService : Service() {
 					if (abs(dx) > 10 || abs(dy) > 10) moved = true
 					params.x = startX + dx
 					params.y = startY + dy
-					val targetView = if (view === bubbleView) bubbleView else panelView
+					val targetView = when {
+						view === bubbleView -> bubbleView
+						view === quickColorView -> quickColorView
+						else -> panelView
+					}
 					targetView?.let {
 						try {
 							windowManager.updateViewLayout(it, params)
+							// Keep CC and W/B chips docked side-by-side when dragging either one.
+							if (view === bubbleView) {
+								quickColorParams.x = params.x + dp(56f)
+								quickColorParams.y = params.y + dp(4f)
+								quickColorView?.let { qc -> windowManager.updateViewLayout(qc, quickColorParams) }
+							} else if (view === quickColorView) {
+								bubbleParams.x = params.x - dp(56f)
+								bubbleParams.y = params.y - dp(4f)
+								bubbleView?.let { bv -> windowManager.updateViewLayout(bv, bubbleParams) }
+							}
 							pushOverlayExclusionRects()
 						} catch (_: Exception) {
 							// Ignore if view was removed during teardown

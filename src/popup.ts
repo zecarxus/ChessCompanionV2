@@ -1,8 +1,8 @@
 import type { Chess } from "chess.js"
 import copy from "copy-to-clipboard"
 import { areArrowsHidden, clearArrows, hideArrows, renderArrows, showArrows, type ArrowDrawItem } from "./arrows.js"
-import { getChess } from "./content.js"
-import { info, recheckTurnNow, setMaxDepth, setMultilines, startEval, stopEval, updateEngine } from "./engine.js"
+import { detectBottomPerspective, getChess } from "./content.js"
+import { info, registerColorSyncHandler, recheckTurnNow, setMaxDepth, setMultilines, startEval, stopEval, updateEngine } from "./engine.js"
 import { toast } from "./util.js"
 
 const inactiveColor = "#7286D3"
@@ -366,7 +366,23 @@ export const loadPopup = () => {
 	const standardButton = document.getElementById("cc-standard-mode-button") as HTMLButtonElement
 	const fenModeButton = document.getElementById("cc-fen-mode-button") as HTMLButtonElement
 
-	const saveGameMode = () => localStorage.setItem("cc-popup-gamemode", currentGameMode.innerText)
+	const styleChoiceBtn = (btn: HTMLButtonElement, active: boolean) => {
+		btn.style.backgroundColor = active ? "#10b981" : "#413931"
+		btn.style.color = active ? "#0b0d10" : "#ffffff"
+		btn.style.fontWeight = active ? "700" : "400"
+	}
+
+	const syncGameModeStyles = () => {
+		const isStd = currentGameMode.innerText === "Standard"
+		styleChoiceBtn(standardButton, isStd)
+		styleChoiceBtn(fenModeButton, !isStd)
+	}
+	syncGameModeStyles()
+
+	const saveGameMode = () => {
+		localStorage.setItem("cc-popup-gamemode", currentGameMode.innerText)
+		syncGameModeStyles()
+	}
 	standardButton.addEventListener("click", () => {
 		currentGameMode.innerText = "Standard"
 		saveGameMode()
@@ -383,6 +399,14 @@ export const loadPopup = () => {
 
 	const whiteButton = document.getElementById("cc-white-button") as HTMLButtonElement
 	const blackButton = document.getElementById("cc-black-button") as HTMLButtonElement
+
+	const syncColorStyles = () => {
+		const isWhite = currentColor.innerText !== "Black"
+		styleChoiceBtn(whiteButton, isWhite)
+		styleChoiceBtn(blackButton, !isWhite)
+		const bridge = (window as unknown as { ChessCompanionNative?: { onColorUpdated?: (c: string) => void } }).ChessCompanionNative
+		bridge?.onColorUpdated?.(currentColor.innerText)
+	}
 
 	const drawCurrentArrows = () => {
 		if (info.waitingForOpponent) {
@@ -428,19 +452,45 @@ export const loadPopup = () => {
 		renderArrows(items)
 	}
 
-	const saveColor = () => {
-		localStorage.setItem("cc-popup-color", currentColor.innerText)
-		recheckTurnNow()
-		drawCurrentArrows()
+	let lastDetectedPerspective: "White" | "Black" | null = null
+	let manualColorOverride = false
+
+	const applyColorSelection = (color: "White" | "Black", isManual: boolean) => {
+		if (isManual) manualColorOverride = true
+		const changed = currentColor.innerText !== color
+		currentColor.innerText = color
+		localStorage.setItem("cc-popup-color", color)
+		syncColorStyles()
+		if (changed) {
+			recheckTurnNow()
+			drawCurrentArrows()
+		}
 	}
-	whiteButton.addEventListener("click", () => {
-		currentColor.innerText = "White"
-		saveColor()
-	})
-	blackButton.addEventListener("click", () => {
-		currentColor.innerText = "Black"
-		saveColor()
-	})
+
+	const syncFromBoardPerspective = () => {
+		const detected = detectBottomPerspective()
+		if (!detected) return
+		if (detected !== lastDetectedPerspective) {
+			lastDetectedPerspective = detected
+			manualColorOverride = false
+			applyColorSelection(detected, false)
+		} else if (!manualColorOverride && currentColor.innerText !== detected) {
+			applyColorSelection(detected, false)
+		}
+	}
+
+	registerColorSyncHandler(() => syncFromBoardPerspective())
+	syncFromBoardPerspective()
+	syncColorStyles()
+
+	whiteButton.addEventListener("click", () => applyColorSelection("White", true))
+	blackButton.addEventListener("click", () => applyColorSelection("Black", true))
+	;(window as unknown as { ccToggleColor?: () => string; ccGetColor?: () => string }).ccToggleColor = () => {
+		const next: "White" | "Black" = currentColor.innerText === "Black" ? "White" : "Black"
+		applyColorSelection(next, true)
+		return next
+	}
+	;(window as unknown as { ccGetColor?: () => string }).ccGetColor = () => currentColor.innerText
 
 	/* --------------------------------- Engine --------------------------------- */
 	const currentEngine = document.getElementById("cc-current-engine") as HTMLSpanElement
@@ -450,7 +500,17 @@ export const loadPopup = () => {
 	const asmButton = document.getElementById("cc-asm-button") as HTMLButtonElement
 	const singleButton = document.getElementById("cc-single-button") as HTMLButtonElement
 
-	const saveEngine = () => localStorage.setItem("cc-popup-engine", currentEngine.innerText)
+	const syncEngineStyles = () => {
+		const isAsm = currentEngine.innerText === "ASM"
+		styleChoiceBtn(singleButton, !isAsm)
+		styleChoiceBtn(asmButton, isAsm)
+	}
+	syncEngineStyles()
+
+	const saveEngine = () => {
+		localStorage.setItem("cc-popup-engine", currentEngine.innerText)
+		syncEngineStyles()
+	}
 	asmButton.addEventListener("click", () => {
 		currentEngine.innerText = "ASM"
 		saveEngine()
@@ -536,6 +596,7 @@ export const loadPopup = () => {
 		if (startButton.innerText === "Stopping...") return
 
 		if (startButton.innerText === "Start hack") {
+			syncFromBoardPerspective()
 			let chess: Chess
 			try {
 				chess = getChess()

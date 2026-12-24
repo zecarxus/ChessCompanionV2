@@ -30,6 +30,7 @@ class ScreenBoardScanner(
 	private val onBoardDetected: (RectF) -> Unit,
 	private val onBoundsChanged: (RectF) -> Unit = {},
 	private val onBoardLost: () -> Unit = {},
+	private val onOrientationDetected: (SideColor) -> Unit = {},
 ) {
 	private var virtualDisplay: VirtualDisplay? = null
 	private var imageReader: ImageReader? = null
@@ -52,6 +53,7 @@ class ScreenBoardScanner(
 	private var activeBoundsCache: RectF? = null
 	private var boardVisible: Boolean = false
 	private var missingFrames: Int = 0
+	private var lastAutoSide: SideColor? = null
 	private val occBuffer = BooleanArray(64)
 	private val whiteBuffer = BooleanArray(64)
 	private val ignoreBuffer = BooleanArray(64)
@@ -61,8 +63,8 @@ class ScreenBoardScanner(
 		override fun run() {
 			if (!scanning || released) return
 			processLatestFrame()
-			// 95ms polling + 2-frame stability check (~190ms) eliminates mid-slide ghost moves like e2->e3->e4.
-			val nextDelay = if (boardVisible) 95L else 650L
+			// Fast 65ms polling with 2-frame stability (~130ms) eliminates mid-slide ghosts while staying super snappy.
+			val nextDelay = if (boardVisible) 65L else 550L
 			workerHandler?.postDelayed(this, nextDelay)
 		}
 	}
@@ -89,6 +91,10 @@ class ScreenBoardScanner(
 		lastSentSignature = ""
 		pendingSignature = ""
 		pendingStableCount = 0
+	}
+
+	fun resetAutoOrientation() {
+		lastAutoSide = null
 	}
 
 	/**
@@ -166,6 +172,7 @@ class ScreenBoardScanner(
 		lastSentSignature = ""
 		pendingSignature = ""
 		pendingStableCount = 0
+		lastAutoSide = null
 		boardVisible = false
 		missingFrames = 0
 	}
@@ -252,10 +259,31 @@ class ScreenBoardScanner(
 					null
 				}
 			} else {
-				// If control panel is open while searching, wait until it closes before auto-detecting.
-				if (pRect != null) return
-				detectBoardBounds(buffer, rowStride, pixelStride, w, h)?.let { d ->
-					RectF(d.left * scaleX, d.top * scaleY, d.right * scaleX, d.bottom * scaleY)
+				// Fast path: once a board is locked, verify cached bounds (~0.2ms) instead of re-scanning
+				// the entire screen 15x/sec, falling back to full detection only if the board moved/disappeared.
+				val cachedRect = if (boardVisible) activeBoundsCache else null
+				if (cachedRect != null) {
+					val imgCached = RectF(
+						cachedRect.left / scaleX,
+						cachedRect.top / scaleY,
+						cachedRect.right / scaleX,
+						cachedRect.bottom / scaleY,
+					)
+					if (hasBoardContrast(buffer, rowStride, pixelStride, w, h, imgCached)) {
+						RectF(cachedRect)
+					} else if (pRect != null) {
+						return
+					} else {
+						detectBoardBounds(buffer, rowStride, pixelStride, w, h)?.let { d ->
+							RectF(d.left * scaleX, d.top * scaleY, d.right * scaleX, d.bottom * scaleY)
+						}
+					}
+				} else {
+					// If control panel is open while searching, wait until it closes before auto-detecting.
+					if (pRect != null) return
+					detectBoardBounds(buffer, rowStride, pixelStride, w, h)?.let { d ->
+						RectF(d.left * scaleX, d.top * scaleY, d.right * scaleX, d.bottom * scaleY)
+					}
 				}
 			}
 
@@ -268,6 +296,7 @@ class ScreenBoardScanner(
 					if (missingFrames >= 5) {
 						boardVisible = false
 						missingFrames = 0
+						lastAutoSide = null
 						activeBoundsCache = null
 						mainHandler.post { onBoardLost() }
 					}
@@ -306,6 +335,52 @@ class ScreenBoardScanner(
 				RectF(it.left / scaleX, it.top / scaleY, it.right / scaleX, it.bottom / scaleY)
 			}
 			sampleBoardOccupancy(buffer, rowStride, pixelStride, w, h, imgBounds, imgBubble, occBuffer, whiteBuffer, ignoreBuffer)
+
+			// Auto-detect White vs Black at the bottom in opening/start positions by checking
+			// piece colors in visual top rows (0..1) vs visual bottom rows (6..7).
+			var topOcc = 0
+			var topWhite = 0
+			var botOcc = 0
+			var botWhite = 0
+			val curWhiteBottom = sideColor == SideColor.WHITE
+			for (idx in 0 until 16) {
+				val visTopIdx = if (curWhiteBottom) idx else 63 - idx
+				if (!ignoreBuffer[visTopIdx] && occBuffer[visTopIdx]) {
+					topOcc++
+					if (whiteBuffer[visTopIdx]) topWhite++
+				}
+				val visBotIdx = if (curWhiteBottom) 63 - idx else idx
+				if (!ignoreBuffer[visBotIdx] && occBuffer[visBotIdx]) {
+					botOcc++
+					if (whiteBuffer[visBotIdx]) botWhite++
+				}
+			}
+			if (topOcc >= 12 && botOcc >= 12) {
+				val topWhiteFrac = topWhite.toDouble() / topOcc
+				val botWhiteFrac = botWhite.toDouble() / botOcc
+				val detectedSide = when {
+					botWhiteFrac >= 0.72 && topWhiteFrac <= 0.28 -> SideColor.WHITE
+					botWhiteFrac <= 0.28 && topWhiteFrac >= 0.72 -> SideColor.BLACK
+					else -> null
+				}
+				if (detectedSide != null && detectedSide != lastAutoSide) {
+					lastAutoSide = detectedSide
+					if (detectedSide != sideColor) {
+						sideColor = detectedSide
+						// Rotate sampled 64-square buffers 180 degrees to match corrected orientation immediately.
+						for (k in 0 until 32) {
+							val opp = 63 - k
+							val tOcc = occBuffer[k]; occBuffer[k] = occBuffer[opp]; occBuffer[opp] = tOcc
+							val tW = whiteBuffer[k]; whiteBuffer[k] = whiteBuffer[opp]; whiteBuffer[opp] = tW
+							val tIgn = ignoreBuffer[k]; ignoreBuffer[k] = ignoreBuffer[opp]; ignoreBuffer[opp] = tIgn
+						}
+						lastSentSignature = ""
+						pendingSignature = ""
+						pendingStableCount = 0
+						mainHandler.post { onOrientationDetected(detectedSide) }
+					}
+				}
+			}
 
 			sigBuilder.setLength(0)
 			for (i in 0 until 64) {

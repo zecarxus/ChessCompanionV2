@@ -39,9 +39,23 @@ let currentSearchId = 0
 let activeSearchId = 0
 let pendingSearch: { searchId: number; fen: string; turn: "w" | "b"; multiPv: number; maxDepth: number } | null = null
 let activeCallback: (() => unknown) | null = null
+let colorSyncHandler: (() => void) | null = null
+export const registerColorSyncHandler = (fn: () => void) => {
+	colorSyncHandler = fn
+}
+
 let lastEmitMs = 0
 let lastEmitDepth = 0
 let emitTimer: ReturnType<typeof setTimeout> | null = null
+let workerStallTimer: ReturnType<typeof setTimeout> | null = null
+let preferNativeEngine = false
+
+interface NativeEngineBridge {
+	startNativeAnalysis?: (searchId: number, fen: string, turn: string, engineMode: string, multiPv: number, maxDepth: number) => void
+	stopNativeAnalysis?: () => void
+}
+const getNativeBridge = (): NativeEngineBridge | undefined =>
+	(window as unknown as { ChessCompanionNative?: NativeEngineBridge }).ChessCompanionNative
 
 let maxDepth: number | null = null
 export const setMaxDepth = (depth: number) => {
@@ -161,11 +175,13 @@ const attachWorkerHandlers = (w: Worker) => {
 		}
 		if (raw === "readyok") {
 			clearWorkerInitTimer()
+			clearWorkerStallTimer()
 			workerReady = true
 			if (pendingSearch) launchPendingSearch()
 			return
 		}
 		if (raw.startsWith("bestmove ")) {
+			clearWorkerStallTimer()
 			if (activeSearchId === currentSearchId) scheduleEmit(true)
 			return
 		}
@@ -173,6 +189,7 @@ const attachWorkerHandlers = (w: Worker) => {
 
 		const data = parseUci(raw)
 		if (!data || data.command !== "info") return
+		clearWorkerStallTimer()
 		if ("lowerbound" in data.args || "upperbound" in data.args) return
 
 		const ml = parseInt(data.args["multipv"]) || 1
@@ -215,8 +232,69 @@ const clearWorkerInitTimer = () => {
 	}
 }
 
+const clearWorkerStallTimer = () => {
+	if (workerStallTimer) {
+		clearTimeout(workerStallTimer)
+		workerStallTimer = null
+	}
+}
+
+const runNativeEval = (searchId: number, fen: string, turn: "w" | "b", multiPv: number, maxD: number): boolean => {
+	const native = getNativeBridge()
+	if (!native?.startNativeAnalysis) return false
+	const mode = (document.getElementById("cc-current-engine") as HTMLSpanElement | null)?.textContent === "ASM" ? "ASM" : "Single"
+	activeSearchId = searchId
+	pendingSearch = null
+	native.startNativeAnalysis(searchId, fen, turn, mode, multiPv, maxD)
+	return true
+}
+
+const winNativeCb = window as unknown as {
+	__ccOnNativeEval?: (payload: {
+		searchId: number
+		depth: number
+		evaluation: string
+		lines: { moves: string[]; evaluation: string }[]
+	}) => void
+}
+winNativeCb.__ccOnNativeEval = (payload) => {
+	if (!analysisActive || info.waitingForOpponent) return
+	if (!payload || payload.searchId !== currentSearchId) return
+	if (payload.depth > info.depth) info.depth = payload.depth
+	info.cloud = false
+	info.evaluation = payload.evaluation || info.evaluation
+	const targetLines = multilines || 3
+	const nextLines = makeDefaultLines()
+	for (let i = 0; i < Math.min(targetLines, payload.lines.length); i++) {
+		const line = payload.lines[i]
+		nextLines[i] = {
+			moves: Array.isArray(line.moves) ? line.moves : [],
+			evaluation: line.evaluation || "",
+		}
+	}
+	info.lines = nextLines
+	scheduleEmit(false)
+}
+
+const recoverStalledWorker = (searchId: number, fen: string, turn: "w" | "b", multiPv: number, maxD: number) => {
+	if (!analysisActive || searchId !== currentSearchId || info.waitingForOpponent) return
+	// If local worker stalled (often CSP on non-Chess.com sites), prefer Android native isolated Stockfish!
+	if (runNativeEval(searchId, fen, turn, multiPv, maxD)) {
+		preferNativeEngine = true
+		engine?.terminate()
+		engine = null
+		workerReady = false
+		return
+	}
+	// Otherwise try recreating ASM worker on desktop/extension.
+	const fallback = localAsmEngine && enginePathLoaded !== localAsmEngine ? localAsmEngine : desiredPath()
+	pendingSearch = { searchId, fen, turn, multiPv, maxDepth: maxD }
+	createWorker(fallback)
+}
+
 const createWorker = (workerPath: string | null) => {
 	clearWorkerInitTimer()
+	clearWorkerStallTimer()
 	engine?.terminate()
 	engine = null
 	enginePathLoaded = null
@@ -229,23 +307,30 @@ const createWorker = (workerPath: string | null) => {
 		enginePathLoaded = workerPath
 		attachWorkerHandlers(w)
 		w.postMessage("uci")
-		// On strict-CSP sites (e.g. Lichess), WASM workers may silently fail without firing onerror.
-		// Auto-fallback to ASM Stockfish if the worker does not respond within 4 seconds.
-		if (localAsmEngine && workerPath !== localAsmEngine) {
-			workerInitTimer = setTimeout(() => {
-				if (!workerReady && engine === w) {
+		// On strict-CSP sites (e.g. Lichess / ChessPoint), WASM workers may silently fail without firing onerror.
+		// Auto-fallback to ASM or Android native Stockfish if the worker does not respond within 2.5 seconds.
+		workerInitTimer = setTimeout(() => {
+			if (!workerReady && engine === w) {
+				if (localAsmEngine && workerPath !== localAsmEngine) {
 					createWorker(localAsmEngine)
+				} else if (pendingSearch) {
+					const s = pendingSearch
+					recoverStalledWorker(s.searchId, s.fen, s.turn, s.multiPv, s.maxDepth)
 				}
-			}, 4000)
-		}
+			}
+		}, 2500)
 	} catch {
 		if (localAsmEngine && workerPath !== localAsmEngine) {
 			createWorker(localAsmEngine)
+		} else if (pendingSearch) {
+			const s = pendingSearch
+			recoverStalledWorker(s.searchId, s.fen, s.turn, s.multiPv, s.maxDepth)
 		}
 	}
 }
 
 export const updateEngine = () => {
+	preferNativeEngine = false
 	createWorker(desiredPath())
 }
 
@@ -261,14 +346,16 @@ const ensureWatchers = (callback: () => unknown) => {
 				// Ignore transient board remount
 			}
 		}
+		colorSyncHandler?.()
 		const curKey = getBoardKey()
 		if (curKey && curKey !== lastBoardKey) {
-			lastBoardKey = curKey
 			try {
 				const nextChess = getChess()
+				// Commit lastBoardKey ONLY after getChess() succeeds so transient animations never freeze the loop!
+				lastBoardKey = curKey
 				startEval(nextChess, callback)
 			} catch {
-				// Ignore transient empty board states during animations
+				// Transient empty/animating board frame — retry automatically on next tick
 			}
 		}
 	}
@@ -282,16 +369,23 @@ const ensureWatchers = (callback: () => unknown) => {
 	}
 
 	if (checker) clearInterval(checker)
-	checker = setInterval(checkBoardChange, 150)
+	checker = setInterval(checkBoardChange, 120)
 
 	if (!moveObserver) {
 		moveObserver = new MutationObserver(() => triggerFastCheck())
-		// Observe document.body so dynamic board re-mounts and move-list updates are never missed.
-		moveObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] })
+		// Observe class, style (Chessground/React transform moves), and data-piece across the DOM.
+		moveObserver.observe(document.body, {
+			childList: true,
+			subtree: true,
+			attributes: true,
+			attributeFilter: ["class", "style", "data-piece"],
+		})
 	}
 }
 
 const stopWatchers = () => {
+	clearWorkerInitTimer()
+	clearWorkerStallTimer()
 	if (checker) {
 		clearInterval(checker)
 		checker = null
@@ -336,6 +430,8 @@ export const startEval = async (chess: Chess, callback: () => unknown) => {
 		info.waitingForOpponent = true
 		activeSearchId = 0
 		pendingSearch = null
+		clearWorkerStallTimer()
+		getNativeBridge()?.stopNativeAnalysis?.()
 		try {
 			engine?.postMessage("stop")
 		} catch {
@@ -347,15 +443,25 @@ export const startEval = async (chess: Chess, callback: () => unknown) => {
 
 	info.waitingForOpponent = false
 
-	// Reuse persistent worker when engine mode hasn't changed (near-instant!).
+	// Reuse persistent worker (or isolated Android native Stockfish on strict-CSP sites) for instant analysis.
 	const wanted = desiredPath()
-	pendingSearch = { searchId, fen, turn: chess.turn(), multiPv: targetLines, maxDepth: targetDepth }
-	if (!engine || enginePathLoaded !== wanted) {
-		createWorker(wanted)
+	clearWorkerStallTimer()
+	if (preferNativeEngine || !wanted) {
+		runNativeEval(searchId, fen, chess.turn(), targetLines, targetDepth)
 	} else {
-		activeSearchId = 0
-		engine.postMessage("stop")
-		engine.postMessage("isready")
+		pendingSearch = { searchId, fen, turn: chess.turn(), multiPv: targetLines, maxDepth: targetDepth }
+		if (!engine || enginePathLoaded !== wanted) {
+			createWorker(wanted)
+		} else {
+			activeSearchId = 0
+			engine.postMessage("stop")
+			engine.postMessage("isready")
+		}
+		workerStallTimer = setTimeout(() => {
+			if (info.depth === 0 && activeCallback && searchId === currentSearchId && !info.waitingForOpponent) {
+				recoverStalledWorker(searchId, fen, chess.turn(), targetLines, targetDepth)
+			}
+		}, 1600)
 	}
 
 	// Race Lichess cloud eval in parallel — never block local Stockfish!
@@ -363,9 +469,11 @@ export const startEval = async (chess: Chess, callback: () => unknown) => {
 	if (!analysisActive || searchId !== currentSearchId || info.waitingForOpponent) return
 
 	if (cloud && cloud.pvs.length > 0 && (targetDepth === -1 || cloud.depth <= targetDepth)) {
-		if (cloud.depth >= info.depth || !engine) {
+		if (cloud.depth >= info.depth || (!engine && !preferNativeEngine)) {
 			activeSearchId = 0
 			pendingSearch = null
+			clearWorkerStallTimer()
+			getNativeBridge()?.stopNativeAnalysis?.()
 			engine?.postMessage("stop")
 			info.cloud = true
 			info.depth = cloud.depth
@@ -404,6 +512,7 @@ export const stopEval = (callback: () => unknown) => {
 		emitTimer = null
 	}
 	stopWatchers()
+	getNativeBridge()?.stopNativeAnalysis?.()
 	try {
 		engine?.postMessage("stop")
 	} catch {

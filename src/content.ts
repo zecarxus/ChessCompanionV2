@@ -327,6 +327,56 @@ const findActiveBoardInfo = ():
 
 export const getActiveBoardElement = (): HTMLElement | null => findActiveBoardInfo()?.board ?? null
 
+/**
+ * Automatically detects whether White or Black pieces sit at the bottom of the visible board
+ * using explicit orientation classes first, then square/piece Y-coordinates as a universal fallback.
+ */
+export const detectBottomPerspective = (): "White" | "Black" | null => {
+	const info = findActiveBoardInfo()
+	if (!info) return null
+
+	if (info.kind === "chesscom") {
+		return info.board.classList.contains("flipped") ? "Black" : "White"
+	}
+
+	if (info.kind === "chessground") {
+		const isBlack = !!(
+			info.board.closest(".orientation-black") ||
+			info.board.classList.contains("orientation-black") ||
+			info.board.getAttribute("data-orientation") === "black"
+		)
+		return isBlack ? "Black" : "White"
+	}
+
+	// Universal [data-square] fallback: compare screen Y of rank-1 squares vs rank-8 squares
+	let rank1Sum = 0
+	let rank1Count = 0
+	let rank8Sum = 0
+	let rank8Count = 0
+	for (const { el, sq } of info.squares) {
+		const rank = sq[1]
+		if (rank === "1" || rank === "8") {
+			const top = el.getBoundingClientRect().top
+			if (rank === "1") {
+				rank1Sum += top
+				rank1Count++
+			} else {
+				rank8Sum += top
+				rank8Count++
+			}
+		}
+	}
+	if (rank1Count > 0 && rank8Count > 0) {
+		const r1 = rank1Sum / rank1Count
+		const r8 = rank8Sum / rank8Count
+		if (Math.abs(r1 - r8) > 10) {
+			return r1 < r8 ? "Black" : "White"
+		}
+	}
+
+	return null
+}
+
 const getChessComPieceMap = (scope: Document | ShadowRoot | Element): Record<string, string> => {
 	const map: Record<string, string> = {}
 	const nodes = scope.querySelectorAll(".piece")
@@ -539,6 +589,17 @@ export const getChess = (forcedGamemode: string | null = null) => {
 		chess.load(fen)
 		return chess
 	} catch {
+		// If turn inference briefly disagreed during a check position, try the opposite turn before failing.
+		const parts = fen.split(" ")
+		if (parts.length >= 2) {
+			parts[1] = parts[1] === "w" ? "b" : "w"
+			try {
+				chess.load(parts.join(" "))
+				return chess
+			} catch {
+				// Fall through
+			}
+		}
 		throw new Error("No game found")
 	}
 }

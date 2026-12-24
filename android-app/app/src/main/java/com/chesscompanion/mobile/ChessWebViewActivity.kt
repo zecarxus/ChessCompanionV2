@@ -30,6 +30,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -82,6 +83,9 @@ class ChessWebViewActivity : AppCompatActivity() {
 	private var localManifestJson: String = """{"version":"1.62"}"""
 	private var defaultUserAgent: String = ""
 	private var desktopMode: Boolean = false
+	private var colorBtn: TextView? = null
+	private var nativeEngine: StockfishEngine? = null
+	@Volatile private var nativeSearchId: Int = 0
 
 	@SuppressLint("SetJavaScriptEnabled")
 	override fun onCreate(savedInstanceState: Bundle?) {
@@ -89,6 +93,31 @@ class ChessWebViewActivity : AppCompatActivity() {
 
 		extensionBundleJs = readAsset("content.bundle.min.js") ?: ""
 		localManifestJson = readAsset("manifest.json") ?: localManifestJson
+
+		nativeEngine = StockfishEngine(
+			context = this,
+			onUpdate = { result ->
+				val sid = nativeSearchId
+				val linesArr = JSONArray()
+				for (line in result.lines) {
+					val mArr = JSONArray()
+					for (m in line.moves) mArr.put(m)
+					linesArr.put(
+						JSONObject()
+							.put("moves", mArr)
+							.put("evaluation", line.evaluation),
+					)
+				}
+				val payload = JSONObject()
+					.put("searchId", sid)
+					.put("depth", result.depth)
+					.put("evaluation", result.evaluation)
+					.put("lines", linesArr)
+					.toString()
+				webView.evaluateJavascript("if (window.__ccOnNativeEval) window.__ccOnNativeEval($payload);", null)
+			},
+			onError = {},
+		)
 
 		val root = FrameLayout(this).apply {
 			setBackgroundColor(Color.rgb(17, 19, 21))
@@ -163,6 +192,23 @@ class ChessWebViewActivity : AppCompatActivity() {
 			gravity = Gravity.CENTER_VERTICAL
 		}
 
+		val quickColorBtn = TextView(this).apply {
+			text = "W"
+			textSize = 12.5f
+			gravity = Gravity.CENTER
+			setTextColor(Color.rgb(17, 19, 21))
+			background = GradientDrawable().apply {
+				shape = GradientDrawable.OVAL
+				setColor(Color.rgb(243, 244, 246))
+				setStroke(dp(1.2f), Color.argb(140, 0, 0, 0))
+			}
+			elevation = dp(4f).toFloat()
+			setOnClickListener {
+				webView.evaluateJavascript("if (window.ccToggleColor) window.ccToggleColor();", null)
+			}
+		}
+		colorBtn = quickColorBtn
+
 		val urlBtn = TextView(this).apply {
 			text = "URL"
 			textSize = 11f
@@ -217,6 +263,10 @@ class ChessWebViewActivity : AppCompatActivity() {
 			}
 		}
 
+		controls.addView(
+			quickColorBtn,
+			LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { rightMargin = dp(8f) },
+		)
 		controls.addView(
 			urlBtn,
 			LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { rightMargin = dp(8f) },
@@ -387,6 +437,47 @@ class ChessWebViewActivity : AppCompatActivity() {
 				startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)))
 			}
 		}
+
+		@JavascriptInterface
+		fun onColorUpdated(color: String) {
+			val isBlack = color == "Black"
+			val density = resources.displayMetrics.density
+			val strokeW = (1.2f * density).toInt()
+			runOnUiThread {
+				colorBtn?.text = if (isBlack) "B" else "W"
+				colorBtn?.setTextColor(if (isBlack) Color.WHITE else Color.rgb(17, 19, 21))
+				colorBtn?.background = GradientDrawable().apply {
+					shape = GradientDrawable.OVAL
+					setColor(if (isBlack) Color.rgb(31, 36, 43) else Color.rgb(243, 244, 246))
+					setStroke(strokeW, if (isBlack) Color.argb(160, 255, 255, 255) else Color.argb(140, 0, 0, 0))
+				}
+			}
+		}
+
+		@JavascriptInterface
+		fun startNativeAnalysis(
+			searchId: Int,
+			fen: String,
+			@Suppress("UNUSED_PARAMETER") turn: String,
+			engineMode: String,
+			multiPv: Int,
+			maxDepth: Int,
+		) {
+			nativeSearchId = searchId
+			val mode = if (engineMode == "ASM") EngineMode.ASM else EngineMode.SINGLE
+			nativeEngine?.analyze(
+				fen = fen,
+				engineMode = mode,
+				multiLines = multiPv.coerceIn(1, 5),
+				maxDepth = maxDepth,
+			)
+		}
+
+		@JavascriptInterface
+		fun stopNativeAnalysis() {
+			nativeSearchId++
+			nativeEngine?.stop()
+		}
 	}
 
 	private fun readAsset(name: String): String? {
@@ -405,6 +496,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 	override fun onDestroy() {
 		super.onDestroy()
 		scope.cancel()
+		nativeEngine?.destroy()
 		webView.destroy()
 	}
 }
