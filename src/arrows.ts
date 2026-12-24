@@ -166,7 +166,9 @@ export const showArrows = () => {
 export const areArrowsHidden = () => arrows?.style.display === "none"
 
 export const loadArrows = () => {
-	const chessBoard = (document.querySelector("wc-chess-board") ?? document.querySelector("chess-board")) as HTMLElement | null
+	const chessBoard = (document.querySelector("wc-chess-board") ??
+		document.querySelector("chess-board") ??
+		document.querySelector("cg-board")) as HTMLElement | null
 	if (arrows && chessBoard && arrows.parentElement === chessBoard) {
 		return
 	}

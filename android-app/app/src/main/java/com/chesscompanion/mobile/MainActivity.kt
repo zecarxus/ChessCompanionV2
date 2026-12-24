@@ -6,13 +6,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.view.Gravity
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -23,6 +26,8 @@ import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
 
+	private fun dp(v: Float): Int = (v * resources.displayMetrics.density).toInt()
+
 	private val projectionLauncher =
 		registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
 			if (result.resultCode == Activity.RESULT_OK && result.data != null) {
@@ -32,7 +37,7 @@ class MainActivity : AppCompatActivity() {
 					putExtra(OverlayService.EXTRA_RESULT_DATA, result.data)
 				}
 				ContextCompat.startForegroundService(this, serviceIntent)
-				Toast.makeText(this, "Overlay started. Open Chess.com now.", Toast.LENGTH_LONG).show()
+				Toast.makeText(this, "Overlay started. Open your chess app now.", Toast.LENGTH_LONG).show()
 				moveTaskToBack(true)
 			} else {
 				Toast.makeText(this, "Screen capture permission denied.", Toast.LENGTH_SHORT).show()
@@ -52,7 +57,7 @@ class MainActivity : AppCompatActivity() {
 		}
 		val container = LinearLayout(this).apply {
 			orientation = LinearLayout.VERTICAL
-			setPadding(56, 96, 56, 72)
+			setPadding(dp(20f), dp(34f), dp(20f), dp(28f))
 		}
 
 		val title = TextView(this).apply {
@@ -61,10 +66,10 @@ class MainActivity : AppCompatActivity() {
 			setTextColor(Color.WHITE)
 		}
 		val subtitle = TextView(this).apply {
-			text = "Native Android port preserving zecarxus/ChessCompanionV1 with both WebView injection and system-wide screen overlay."
+			text = "Native Android port preserving zecarxus/ChessCompanionV1 with WebView injection for any chess link and system-wide screen overlay."
 			textSize = 14f
 			setTextColor(Color.rgb(156, 163, 175))
-			setPadding(0, 14, 0, 48)
+			setPadding(0, dp(6f), 0, dp(18f))
 		}
 
 		container.addView(title)
@@ -81,10 +86,12 @@ class MainActivity : AppCompatActivity() {
 			},
 		)
 
+		container.addView(customLinkCard())
+
 		container.addView(
 			modeCard(
-				heading = "2. System Screen Overlay (Any Chess App)",
-				body = "Draws floating click-through arrows over the Chess.com Android app using MediaProjection + SYSTEM_ALERT_WINDOW. Includes draggable control panel and 8x8 board calibration grid. Pixel scanning detects board changes; use FEN input or WebView mode for exact mid-game positions.",
+				heading = "3. System Screen Overlay (Any Native Chess App)",
+				body = "Draws floating click-through arrows over native chess apps using MediaProjection + SYSTEM_ALERT_WINDOW. Includes 8x8 board calibration, stability lock, and quick W<->B turn flip.",
 				buttonText = "Start Screen Overlay",
 				accent = false,
 			) {
@@ -102,7 +109,7 @@ class MainActivity : AppCompatActivity() {
 					LinearLayout.LayoutParams.MATCH_PARENT,
 					LinearLayout.LayoutParams.WRAP_CONTENT,
 				).apply {
-					topMargin = 24
+					topMargin = dp(8f)
 				}
 				setOnClickListener {
 					stopService(Intent(this@MainActivity, OverlayService::class.java))
@@ -113,6 +120,132 @@ class MainActivity : AppCompatActivity() {
 
 		scroll.addView(container)
 		setContentView(scroll)
+	}
+
+	private fun customLinkCard(): LinearLayout {
+		val urlInput = EditText(this).apply {
+			hint = "https://lichess.org or any chess link"
+			setHintTextColor(Color.rgb(107, 114, 128))
+			setTextColor(Color.WHITE)
+			textSize = 14f
+			isSingleLine = true
+			inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+			setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+			background = GradientDrawable().apply {
+				cornerRadius = dp(8f).toFloat()
+				setColor(Color.rgb(17, 19, 21))
+				setStroke(dp(1f), Color.rgb(60, 66, 76))
+			}
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.MATCH_PARENT,
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+			).apply {
+				bottomMargin = dp(8f)
+			}
+		}
+
+		fun quickChip(label: String, targetUrl: String): Button {
+			return Button(this).apply {
+				text = label
+				isAllCaps = false
+				textSize = 12f
+				setTextColor(Color.rgb(209, 213, 219))
+				background = GradientDrawable().apply {
+					cornerRadius = dp(6f).toFloat()
+					setColor(Color.rgb(38, 42, 48))
+				}
+				setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+				minHeight = 0
+				minimumHeight = 0
+				setOnClickListener {
+					urlInput.setText(targetUrl)
+					urlInput.setSelection(targetUrl.length)
+				}
+			}
+		}
+
+		val chipsRow = LinearLayout(this).apply {
+			orientation = LinearLayout.HORIZONTAL
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.MATCH_PARENT,
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+			).apply {
+				bottomMargin = dp(10f)
+			}
+			addView(
+				quickChip("Lichess", "https://lichess.org"),
+				LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+					rightMargin = dp(6f)
+				},
+			)
+			addView(
+				quickChip("ChessKid", "https://www.chesskid.com"),
+				LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+					rightMargin = dp(6f)
+				},
+			)
+			addView(
+				quickChip("Chess.com", "https://www.chess.com/play/computer"),
+				LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+			)
+		}
+
+		return LinearLayout(this).apply {
+			orientation = LinearLayout.VERTICAL
+			background = GradientDrawable().apply {
+				cornerRadius = dp(10f).toFloat()
+				setColor(Color.rgb(26, 29, 33))
+			}
+			setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.MATCH_PARENT,
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+			).apply {
+				bottomMargin = dp(12f)
+			}
+
+			addView(
+				TextView(context).apply {
+					text = "2. Any Chess Website Link (WebView Overlay)"
+					textSize = 16f
+					setTextColor(Color.WHITE)
+				},
+			)
+			addView(
+				TextView(context).apply {
+					text = "Opens any chess link inside the same WebView overlay with a built-in URL switcher. Direct DOM board reading works on Chess.com and Lichess/Chessground sites; other custom-canvas sites may need Screen Overlay mode."
+					textSize = 13f
+					setTextColor(Color.rgb(156, 163, 175))
+					setPadding(0, dp(5f), 0, dp(10f))
+				},
+			)
+			addView(urlInput)
+			addView(chipsRow)
+			addView(
+				Button(context).apply {
+					text = "Open Link with Overlay"
+					isAllCaps = false
+					gravity = Gravity.CENTER
+					setTextColor(Color.WHITE)
+					setBackgroundColor(Color.rgb(46, 51, 58))
+					setOnClickListener {
+						val normalized = ChessWebViewActivity.normalizeUrl(urlInput.text?.toString())
+						if (normalized == null) {
+							Toast.makeText(
+								this@MainActivity,
+								"Enter a valid http or https chess link.",
+								Toast.LENGTH_SHORT,
+							).show()
+							return@setOnClickListener
+						}
+						val intent = Intent(this@MainActivity, ChessWebViewActivity::class.java).apply {
+							putExtra(ChessWebViewActivity.EXTRA_START_URL, normalized)
+						}
+						startActivity(intent)
+					}
+				},
+			)
+		}
 	}
 
 	private fun startOverlayFlow() {
@@ -148,13 +281,16 @@ class MainActivity : AppCompatActivity() {
 	): LinearLayout {
 		return LinearLayout(this).apply {
 			orientation = LinearLayout.VERTICAL
-			setBackgroundColor(Color.rgb(26, 29, 33))
-			setPadding(36, 32, 36, 32)
+			background = GradientDrawable().apply {
+				cornerRadius = dp(10f).toFloat()
+				setColor(Color.rgb(26, 29, 33))
+			}
+			setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
 			layoutParams = LinearLayout.LayoutParams(
 				LinearLayout.LayoutParams.MATCH_PARENT,
 				LinearLayout.LayoutParams.WRAP_CONTENT,
 			).apply {
-				bottomMargin = 28
+				bottomMargin = dp(12f)
 			}
 
 			addView(
@@ -169,7 +305,7 @@ class MainActivity : AppCompatActivity() {
 					text = body
 					textSize = 13f
 					setTextColor(Color.rgb(156, 163, 175))
-					setPadding(0, 12, 0, 24)
+					setPadding(0, dp(5f), 0, dp(10f))
 				},
 			)
 			addView(

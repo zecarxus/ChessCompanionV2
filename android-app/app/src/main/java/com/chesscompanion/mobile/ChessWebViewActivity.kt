@@ -1,13 +1,16 @@
 package com.chesscompanion.mobile
 
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.text.InputType
 import android.view.Gravity
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -16,9 +19,11 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,13 +34,47 @@ import org.json.JSONObject
 
 /**
  * Mode 1: Direct 1:1 port of zecarxus/ChessCompanionV1 inside an Android WebView.
- * - Loads https://www.chess.com
+ * - Loads Chess.com by default, or any http/https chess link passed via EXTRA_START_URL
  * - Serves bundled Stockfish 10 WASM/ASM same-origin at /__cc_engine__/ via shouldInterceptRequest
  * - Bridges chrome.runtime fetchData calls natively (zero CORS)
  * - Injects compiled content.bundle.min.js with touch dragging & native ClipboardManager
- * - Includes floating PC/Mob toggle (desktop UA) and CC toggle (replaces Shift+A)
+ * - Includes floating URL switcher, PC/Mob toggle (desktop UA), and CC toggle (replaces Shift+A)
  */
 class ChessWebViewActivity : AppCompatActivity() {
+
+	companion object {
+		const val EXTRA_START_URL = "start_url"
+		const val DEFAULT_URL = "https://www.chess.com/play/computer"
+
+		fun normalizeUrl(raw: String?): String? {
+			val trimmed = raw?.trim().orEmpty()
+			if (trimmed.isEmpty()) return null
+			val lower = trimmed.lowercase()
+			if (lower.startsWith("javascript:") ||
+				lower.startsWith("file:") ||
+				lower.startsWith("content:") ||
+				lower.startsWith("data:") ||
+				lower.startsWith("intent:")
+			) {
+				return null
+			}
+			val withScheme = if (lower.startsWith("http://") || lower.startsWith("https://")) {
+				trimmed
+			} else {
+				"https://$trimmed"
+			}
+			val uri = try {
+				Uri.parse(withScheme)
+			} catch (_: Exception) {
+				return null
+			}
+			val scheme = uri.scheme?.lowercase() ?: return null
+			val host = uri.host?.lowercase() ?: return null
+			if (scheme != "http" && scheme != "https") return null
+			if (!host.contains(".") && host != "localhost") return null
+			return uri.toString()
+		}
+	}
 
 	private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 	private lateinit var webView: WebView
@@ -69,10 +108,13 @@ class ChessWebViewActivity : AppCompatActivity() {
 			webViewClient = object : WebViewClient() {
 				override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
 					val url = request?.url ?: return null
-					val host = url.host ?: return null
+					val scheme = url.scheme?.lowercase() ?: return null
 					val path = url.path ?: return null
-					if (host.endsWith("chess.com") && path.startsWith("/__cc_engine__/")) {
+					if ((scheme == "http" || scheme == "https") && path.startsWith("/__cc_engine__/")) {
 						val fileName = url.lastPathSegment ?: return null
+						if (fileName.contains("..") || fileName.contains('/') || fileName.contains('\\')) {
+							return null
+						}
 						val mime = when {
 							fileName.endsWith(".wasm") -> "application/wasm"
 							fileName.endsWith(".js") -> "application/javascript"
@@ -89,16 +131,15 @@ class ChessWebViewActivity : AppCompatActivity() {
 
 				override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
 					val uri = request?.url ?: return false
-					if (uri.host?.contains("lichess.org") == true) {
-						startActivity(Intent(Intent.ACTION_VIEW, uri))
-						return true
-					}
-					return false
+					val scheme = uri.scheme?.lowercase() ?: return true
+					// Keep http/https chess sites (including Lichess) right inside WebView;
+					// explicit "Open in Lichess" button uses window.open -> openExternal().
+					return scheme != "http" && scheme != "https"
 				}
 
 				override fun onPageFinished(view: WebView?, url: String?) {
 					super.onPageFinished(view, url)
-					if (url?.contains("chess.com") == true) {
+					if (url?.startsWith("http://") == true || url?.startsWith("https://") == true) {
 						injectExtension()
 					}
 				}
@@ -116,10 +157,24 @@ class ChessWebViewActivity : AppCompatActivity() {
 		val density = resources.displayMetrics.density
 		fun dp(v: Float) = (v * density).toInt()
 
-		// Floating controls: PC/Mobile layout toggle + CC menu minimize/expand toggle (keeps red/green boxes visible!)
+		// Floating controls: URL switcher + PC/Mobile layout toggle + CC menu toggle
 		val controls = LinearLayout(this).apply {
 			orientation = LinearLayout.HORIZONTAL
 			gravity = Gravity.CENTER_VERTICAL
+		}
+
+		val urlBtn = TextView(this).apply {
+			text = "URL"
+			textSize = 11f
+			gravity = Gravity.CENTER
+			setTextColor(Color.WHITE)
+			background = GradientDrawable().apply {
+				shape = GradientDrawable.OVAL
+				setColor(Color.argb(235, 38, 42, 48))
+				setStroke(dp(1.2f), Color.argb(120, 255, 255, 255))
+			}
+			elevation = dp(4f).toFloat()
+			setOnClickListener { showUrlDialog() }
 		}
 
 		val pcBtn = TextView(this).apply {
@@ -127,8 +182,8 @@ class ChessWebViewActivity : AppCompatActivity() {
 			textSize = 12f
 			gravity = Gravity.CENTER
 			setTextColor(Color.WHITE)
-			background = android.graphics.drawable.GradientDrawable().apply {
-				shape = android.graphics.drawable.GradientDrawable.OVAL
+			background = GradientDrawable().apply {
+				shape = GradientDrawable.OVAL
 				setColor(Color.argb(235, 38, 42, 48))
 				setStroke(dp(1.2f), Color.argb(120, 255, 255, 255))
 			}
@@ -150,8 +205,8 @@ class ChessWebViewActivity : AppCompatActivity() {
 			textSize = 13f
 			gravity = Gravity.CENTER
 			setTextColor(Color.rgb(11, 13, 16))
-			background = android.graphics.drawable.GradientDrawable().apply {
-				shape = android.graphics.drawable.GradientDrawable.OVAL
+			background = GradientDrawable().apply {
+				shape = GradientDrawable.OVAL
 				setColor(Color.rgb(16, 185, 129))
 				setStroke(dp(1.5f), Color.argb(140, 0, 0, 0))
 			}
@@ -162,6 +217,10 @@ class ChessWebViewActivity : AppCompatActivity() {
 			}
 		}
 
+		controls.addView(
+			urlBtn,
+			LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { rightMargin = dp(8f) },
+		)
 		controls.addView(
 			pcBtn,
 			LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { rightMargin = dp(8f) },
@@ -178,7 +237,35 @@ class ChessWebViewActivity : AppCompatActivity() {
 		root.addView(controls, btnParams)
 
 		setContentView(root)
-		webView.loadUrl("https://www.chess.com/play/computer")
+		val startUrl = normalizeUrl(intent?.getStringExtra(EXTRA_START_URL)) ?: DEFAULT_URL
+		webView.loadUrl(startUrl)
+	}
+
+	private fun showUrlDialog() {
+		val density = resources.displayMetrics.density
+		val pad = (18f * density).toInt()
+		val input = EditText(this).apply {
+			inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+			isSingleLine = true
+			hint = "https://lichess.org or any chess link"
+			setText(webView.url ?: DEFAULT_URL)
+			setSelection(text.length)
+			setPadding(pad, pad / 2, pad, pad / 2)
+		}
+		AlertDialog.Builder(this)
+			.setTitle("Open Chess Website")
+			.setMessage("Direct DOM reading works on Chess.com and Lichess/Chessground sites. Other custom sites may need Screen Overlay mode.")
+			.setView(input)
+			.setPositiveButton("Go") { _, _ ->
+				val target = normalizeUrl(input.text?.toString())
+				if (target == null) {
+					Toast.makeText(this, "Enter a valid http or https link.", Toast.LENGTH_SHORT).show()
+				} else {
+					webView.loadUrl(target)
+				}
+			}
+			.setNegativeButton("Cancel", null)
+			.show()
 	}
 
 	private fun injectExtension() {
@@ -260,8 +347,9 @@ class ChessWebViewActivity : AppCompatActivity() {
 
 		@JavascriptInterface
 		fun openExternal(url: String) {
+			val safeUrl = normalizeUrl(url) ?: return
 			runOnUiThread {
-				startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+				startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)))
 			}
 		}
 	}

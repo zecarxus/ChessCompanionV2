@@ -730,9 +730,25 @@ class OverlayService : Service() {
 		root.addView(
 			row(
 				smallButton("Calibrate") { openCalibration() },
+				smallButton("W↔B") {
+					val parts = chessState.toFen().split(" ").toMutableList()
+					if (parts.size >= 2) {
+						parts[1] = if (parts[1] == "w") "b" else "w"
+						chessState.loadFen(parts.joinToString(" "))
+						isOutOfSync = false
+						consecutiveMismatchFrames = 0
+						updateBubbleState(active = isScanning, outOfSync = false)
+						val nextFen = chessState.toFen()
+						fenInput.setText(nextFen)
+						statusText?.text = "Turn flipped to ${if (parts[1] == "w") "White" else "Black"}."
+						analyzingFen = null
+						if (isScanning) evaluateIfMyTurn(nextFen)
+					}
+				},
 				smallButton("Undo") {
 					if (chessState.undo()) {
 						isOutOfSync = false
+						consecutiveMismatchFrames = 0
 						updateBubbleState(active = isScanning, outOfSync = false)
 						fenInput.setText(chessState.toFen())
 						statusText?.text = "Reverted last move."
@@ -743,6 +759,7 @@ class OverlayService : Service() {
 				smallButton("Reset") {
 					chessState.reset()
 					isOutOfSync = false
+					consecutiveMismatchFrames = 0
 					lastScreenOcc = null
 					lastScreenWhite = null
 					lastScreenIgnore = null
@@ -924,18 +941,18 @@ class OverlayService : Service() {
 	}
 
 	private fun redrawArrows() {
-		var linesToDraw = lastEval?.lines ?: emptyList()
+		var linesToDraw = if (isOutOfSync) emptyList() else (lastEval?.lines ?: emptyList())
 		val occ = lastScreenOcc
 		val white = lastScreenWhite
 		val ignore = lastScreenIgnore
 		val bestUci = linesToDraw.firstOrNull()?.moves?.firstOrNull()
-		if (bestUci != null && occ != null && white != null && ignore != null && !isOutOfSync) {
+		if (bestUci != null && occ != null && white != null && ignore != null) {
 			if (!chessState.isMoveConsistentWithScreen(bestUci, settings.sideColor, occ, white, ignore)) {
-				// Never draw impossible arrows (e.g. from an empty square or straight through a blocker).
+				// Never draw impossible arrows (e.g. from an empty square, wrong color, or through a blocker).
 				linesToDraw = emptyList()
 				isOutOfSync = true
 				updateBubbleState(active = isScanning, outOfSync = true)
-				statusText?.text = "Out of sync — tap Reset or paste FEN"
+				statusText?.text = "Out of sync — tap W↔B, Reset, or paste FEN"
 			}
 		}
 		lastDrawnBestMove = if (settings.arrowsHidden) null else linesToDraw.firstOrNull()?.moves?.firstOrNull()

@@ -13,6 +13,55 @@ const queryMoveNodes = () => {
 
 export const getMoveCount = () => queryMoveNodes().length
 
+const ROLE_TO_CHAR: Record<string, string> = {
+	pawn: "p",
+	knight: "n",
+	bishop: "b",
+	rook: "r",
+	queen: "q",
+	king: "k",
+}
+
+const getCgSquareFromEl = (el: Element, board: Element): string | null => {
+	const rect = board.getBoundingClientRect()
+	if (rect.width <= 0 || rect.height <= 0) return null
+	const er = el.getBoundingClientRect()
+	if (er.width <= 0 || er.height <= 0) return null
+	const cellW = rect.width / 8
+	const cellH = rect.height / 8
+	const cx = er.left + er.width / 2 - rect.left
+	const cy = er.top + er.height / 2 - rect.top
+	const visCol = Math.max(0, Math.min(7, Math.floor(cx / cellW)))
+	const visRow = Math.max(0, Math.min(7, Math.floor(cy / cellH)))
+	const flipped = !!board.closest(".orientation-black")
+	const file = flipped ? 8 - visCol : visCol + 1
+	const rank = flipped ? visRow + 1 : 8 - visRow
+	return `${file}${rank}`
+}
+
+const getLichessPieceMap = (): Record<string, string> => {
+	const map: Record<string, string> = {}
+	const board = document.querySelector("cg-board")
+	if (!board) return map
+	const pieces = board.querySelectorAll("piece")
+	for (const el of Array.from(pieces)) {
+		if (el.classList.contains("ghost") || el.classList.contains("dragging")) continue
+		const color = el.classList.contains("white") ? "w" : el.classList.contains("black") ? "b" : null
+		if (!color) continue
+		let roleChar: string | null = null
+		for (const [role, ch] of Object.entries(ROLE_TO_CHAR)) {
+			if (el.classList.contains(role)) {
+				roleChar = ch
+				break
+			}
+		}
+		if (!roleChar) continue
+		const sq = getCgSquareFromEl(el, board)
+		if (sq) map[sq] = `${color}${roleChar}`
+	}
+	return map
+}
+
 const getPieceMap = (): Record<string, string> => {
 	const map: Record<string, string> = {}
 	const nodes = document.querySelectorAll(".piece")
@@ -28,7 +77,9 @@ const getPieceMap = (): Record<string, string> => {
 		}
 		if (sq && pc) map[sq] = pc
 	}
-	return map
+	if (Object.keys(map).length > 0) return map
+	// Fallback: Lichess / Chessground DOM (cg-board)
+	return getLichessPieceMap()
 }
 
 const inferTurnFromHighlights = (pieceMap: Record<string, string>): "w" | "b" | null => {
@@ -41,6 +92,17 @@ const inferTurnFromHighlights = (pieceMap: Record<string, string>): "w" | "b" | 
 				if (pc && pc[0] === "w") return "b"
 				if (pc && pc[0] === "b") return "w"
 			}
+		}
+	}
+	// Lichess / Chessground last-move highlights
+	const cgBoard = document.querySelector("cg-board")
+	if (cgBoard) {
+		const lastMoves = cgBoard.querySelectorAll("square.last-move")
+		for (const el of Array.from(lastMoves)) {
+			const sq = getCgSquareFromEl(el, cgBoard)
+			const pc = sq ? pieceMap[sq] : null
+			if (pc && pc[0] === "w") return "b"
+			if (pc && pc[0] === "b") return "w"
 		}
 	}
 	return null

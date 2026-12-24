@@ -43,6 +43,8 @@ class ScreenBoardScanner(
 	@Volatile private var manualBounds: RectF? = null
 	@Volatile private var sideColor: SideColor = SideColor.WHITE
 	@Volatile private var lastSentSignature: String = ""
+	private var pendingSignature: String = ""
+	private var pendingStableCount: Int = 0
 	@Volatile private var bubbleScreenRect: RectF? = null
 	@Volatile private var panelScreenRect: RectF? = null
 	@Volatile private var ignoreNextUntilMs: Long = 0L
@@ -59,8 +61,8 @@ class ScreenBoardScanner(
 		override fun run() {
 			if (!scanning || released) return
 			processLatestFrame()
-			// Snappy 75ms polling when board is visible (< 1.5ms CPU per frame), light 650ms when searching.
-			val nextDelay = if (boardVisible) 75L else 650L
+			// 95ms polling + 2-frame stability check (~190ms) eliminates mid-slide ghost moves like e2->e3->e4.
+			val nextDelay = if (boardVisible) 95L else 650L
 			workerHandler?.postDelayed(this, nextDelay)
 		}
 	}
@@ -85,6 +87,8 @@ class ScreenBoardScanner(
 
 	fun forceEmitNextFrame() {
 		lastSentSignature = ""
+		pendingSignature = ""
+		pendingStableCount = 0
 	}
 
 	/**
@@ -97,6 +101,8 @@ class ScreenBoardScanner(
 		if (settleDelayMs > 0L) {
 			ignoreNextUntilMs = android.os.SystemClock.uptimeMillis() + settleDelayMs
 			lastSentSignature = ""
+			pendingSignature = ""
+			pendingStableCount = 0
 		}
 	}
 
@@ -309,7 +315,16 @@ class ScreenBoardScanner(
 				)
 			}
 			val sig = sigBuilder.toString()
-			if (newlyDetected || sig != lastSentSignature) {
+			if (sig == pendingSignature) {
+				pendingStableCount++
+			} else {
+				pendingSignature = sig
+				pendingStableCount = 1
+			}
+			// Require 2 identical consecutive frames before emitting occupancy changes so sliding piece
+			// animations (e.g. e2 sliding past e3 on its way to e4) never flip ChessState's turn wrong!
+			val isStable = pendingStableCount >= 2
+			if ((newlyDetected && isStable) || (isStable && sig != lastSentSignature)) {
 				lastSentSignature = sig
 				val occCopy = occBuffer.copyOf()
 				val whiteCopy = whiteBuffer.copyOf()
