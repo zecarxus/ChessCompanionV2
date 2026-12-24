@@ -417,10 +417,14 @@ class ScreenBoardScanner(
 		}
 	}
 
+	private fun isEmeraldOverlayPixel(r: Int, g: Int, b: Int): Boolean =
+		r <= 55 && g in 155..215 && b in 100..158
+
 	private fun isOverlayPixel(r: Int, g: Int, b: Int): Boolean {
-		// Emerald arrow/box (#10b981) or red source box (#ef4444)
-		val isEmerald = g > 140 && r < 95 && b > 85 && b < 185
-		val isRedBox = r > 195 && g < 120 && b < 120
+		// Tight match for our emerald arrow/box (#10b981) or red source box (#ef4444)
+		// without falsely matching pure red (#ff0000) Lichess check halos or board theme greens.
+		val isEmerald = isEmeraldOverlayPixel(r, g, b)
+		val isRedBox = r >= 210 && g in 40..95 && b in 40..95
 		return isEmerald || isRedBox
 	}
 
@@ -548,7 +552,7 @@ class ScreenBoardScanner(
 						val r = buf.get(off).toInt() and 0xFF
 						val g = buf.get(off + 1).toInt() and 0xFF
 						val b = buf.get(off + 2).toInt() and 0xFF
-						if (isOverlayPixel(r, g, b)) {
+						if (isEmeraldOverlayPixel(r, g, b)) {
 							gridValid[idx] = false
 							continue
 						}
@@ -702,7 +706,7 @@ class ScreenBoardScanner(
 	): RectF? {
 		val minDim = min(w, h).toFloat()
 		val scales = if (w <= h) {
-			floatArrayOf(1.0f, 0.96f, 0.92f, 0.88f)
+			floatArrayOf(1.0f, 0.96f, 0.92f, 0.88f, 0.84f, 0.78f)
 		} else {
 			floatArrayOf(0.92f, 0.84f, 0.76f, 0.68f)
 		}
@@ -713,12 +717,49 @@ class ScreenBoardScanner(
 		for (scale in scales) {
 			val size = minDim * scale
 			val cell = size / 8f
-			val left = (w - size) / 2f
-			val right = left + size
 			val seamOffset = max(2, (cell * 0.06f).toInt())
 			val stepY = max(2, (cell / 14f).toInt())
 			val rows = h / stepY
 			if (rows <= 0) continue
+
+			// Snap horizontal left within +-0.42*cell around center so padded/offset web & canvas boards
+			// align within ~2px without ever jumping a full column.
+			var left = (w - size) / 2f
+			val maxShift = min((w - size) / 2f, cell * 0.42f).toInt()
+			if (maxShift >= 3) {
+				var bestLeft = left
+				var bestLeftScore = -1.0
+				val py1 = (h * 0.35f).toInt()
+				val py2 = (h * 0.45f).toInt()
+				val py3 = (h * 0.55f).toInt()
+				val py4 = (h * 0.65f).toInt()
+				var dx = -maxShift
+				while (dx <= maxShift) {
+					val candLeft = ((w - size) / 2f + dx).coerceIn(0f, max(0f, w - size))
+					var score = 0.0
+					for (py in intArrayOf(py1, py2, py3, py4)) {
+						var prevSign = 0
+						for (k in 1..7) {
+							val sx = (candLeft + k * cell).toInt()
+							val diff = lumaAt(buf, rowStride, pixelStride, sx + 2, py, w, h) -
+								lumaAt(buf, rowStride, pixelStride, sx - 2, py, w, h)
+							val ad = abs(diff)
+							if (ad >= 18.0) {
+								val s = if (diff > 0) 1 else -1
+								if (prevSign == 0 || s != prevSign) score += ad
+								prevSign = s
+							}
+						}
+					}
+					if (score > bestLeftScore) {
+						bestLeftScore = score
+						bestLeft = candLeft
+					}
+					dx += 2
+				}
+				left = bestLeft
+			}
+			val right = left + size
 
 			val maxGap = max(2, ((cell * 0.25f) / stepY).toInt())
 			var runStart = -1

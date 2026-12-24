@@ -431,15 +431,23 @@ class OverlayService : Service() {
 						evaluateIfMyTurn(fen)
 					} else {
 						val mismatch = chessState.countOccMismatch(occ, ignoreMask)
-						if (mismatch >= 3) {
+						val cleanMatch = chessState.hasCleanScreenMatch(occ, isWhite, ignoreMask)
+						val bestUci = lastEval?.lines?.firstOrNull()?.moves?.firstOrNull()
+						val evalConsistent = bestUci == null ||
+							chessState.isMoveConsistentWithScreen(bestUci, settings.sideColor, occ, isWhite, ignoreMask)
+						if (mismatch >= 3 || (cleanMatch && !evalConsistent)) {
 							consecutiveMismatchFrames++
-							if (consecutiveMismatchFrames >= 4) {
+							if (consecutiveMismatchFrames >= 4 || (cleanMatch && !evalConsistent)) {
 								isOutOfSync = true
 								updateBubbleState(active = true, outOfSync = true)
 								clearActiveEval()
-								statusText?.text = "Out of sync ($mismatch sq) — tap Reset or paste FEN"
+								statusText?.text = if (chessState.toMoveListText().isBlank()) {
+									"Mid-game board — tap Paste FEN or start new game"
+								} else {
+									"Out of sync ($mismatch sq) — tap W↔B, Paste FEN, or Reset"
+								}
 							}
-						} else {
+						} else if (cleanMatch) {
 							consecutiveMismatchFrames = 0
 							isOutOfSync = false
 							updateBubbleState(active = true, outOfSync = false)
@@ -448,6 +456,8 @@ class OverlayService : Service() {
 							} else if (chessState.getTurnColor() != settings.sideColor && analyzingFen != null) {
 								evaluateIfMyTurn(fen)
 							}
+						} else {
+							consecutiveMismatchFrames = 0
 						}
 					}
 				}
@@ -856,11 +866,28 @@ class OverlayService : Service() {
 		root.addView(evalText)
 		root.addView(depthText)
 
-		// Copy FEN / Copy PGN / Open in Lichess
+		// Copy FEN / Paste FEN / Copy PGN / Open in Lichess
 		root.addView(
 			row(
 				smallButton("Copy FEN") {
 					copyToClipboard("FEN", chessState.toFen())
+				},
+				smallButton("Paste FEN") {
+					val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+					val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+					if (clipText.isNotEmpty() && chessState.loadFen(clipText)) {
+						isOutOfSync = false
+						consecutiveMismatchFrames = 0
+						updateBubbleState(active = isScanning, outOfSync = false)
+						val nextFen = chessState.toFen()
+						fenInput.setText(nextFen)
+						statusText?.text = "Synced from pasted FEN."
+						analyzingFen = null
+						scanner?.forceEmitNextFrame()
+						if (isScanning) evaluateIfMyTurn(nextFen) else redrawArrows()
+					} else {
+						Toast.makeText(this, "Copy a valid FEN first.", Toast.LENGTH_SHORT).show()
+					}
 				},
 				smallButton("Copy PGN") {
 					val pgn = chessState.toMoveListText().ifBlank { chessState.toFen() }

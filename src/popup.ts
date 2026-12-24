@@ -1,7 +1,7 @@
 import type { Chess } from "chess.js"
 import copy from "copy-to-clipboard"
 import { areArrowsHidden, clearArrows, hideArrows, renderArrows, showArrows, type ArrowDrawItem } from "./arrows.js"
-import { detectBottomPerspective, getChess } from "./content.js"
+import { detectBottomPerspective, getChess, hasCanvasBoard } from "./content.js"
 import { info, registerColorSyncHandler, recheckTurnNow, setMaxDepth, setMultilines, startEval, stopEval, updateEngine } from "./engine.js"
 import { toast } from "./util.js"
 
@@ -601,7 +601,11 @@ export const loadPopup = () => {
 			try {
 				chess = getChess()
 			} catch {
-				toast("No readable board found yet. Open an active game, or use Screen Overlay for canvas boards.")
+				if (hasCanvasBoard()) {
+					toast("Canvas board detected — go Home → 5. System Screen Overlay to scan this board!", "#d97706")
+				} else {
+					toast("No readable board found yet. Open an active game, or use Screen Overlay for canvas boards.")
+				}
 				return
 			}
 

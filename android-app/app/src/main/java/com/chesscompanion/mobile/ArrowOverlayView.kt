@@ -120,9 +120,9 @@ class ArrowOverlayView(context: Context) : View(context) {
 		fillPaint: Paint,
 		strokePaint: Paint,
 	) {
-		val inset = cellSize * 0.055f
-		val radius = cellSize * 0.1f
-		val strokeW = cellSize * 0.088f
+		val inset = cellSize * 0.04f
+		val radius = cellSize * 0.09f
+		val strokeW = cellSize * 0.065f
 		drawnRect.set(
 			rect.left + inset,
 			rect.top + inset,
@@ -130,7 +130,7 @@ class ArrowOverlayView(context: Context) : View(context) {
 			rect.bottom - inset,
 		)
 		canvas.drawRoundRect(drawnRect, radius, radius, fillPaint)
-		boxHaloPaint.strokeWidth = strokeW + 3.5f
+		boxHaloPaint.strokeWidth = strokeW + 2.5f
 		canvas.drawRoundRect(drawnRect, radius, radius, boxHaloPaint)
 		strokePaint.strokeWidth = strokeW
 		canvas.drawRoundRect(drawnRect, radius, radius, strokePaint)

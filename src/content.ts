@@ -208,14 +208,43 @@ const extractPieceFromSquareEl = (sqEl: Element): string | null => {
 const getCgSquareFromEl = (el: Element, board: Element): string | null => {
 	const rect = board.getBoundingClientRect()
 	if (rect.width <= 0 || rect.height <= 0) return null
-	const er = el.getBoundingClientRect()
-	if (er.width <= 0 || er.height <= 0) return null
 	const cellW = rect.width / 8
 	const cellH = rect.height / 8
-	const cx = er.left + er.width / 2 - rect.left
-	const cy = er.top + er.height / 2 - rect.top
-	const visCol = Math.max(0, Math.min(7, Math.floor(cx / cellW)))
-	const visRow = Math.max(0, Math.min(7, Math.floor(cy / cellH)))
+
+	// Prefer CSS inline transform (Chessground sets destination transform immediately at 0ms
+	// before CSS transition finishes animating getBoundingClientRect).
+	let visCol = -1
+	let visRow = -1
+	const styleTransform = (el as HTMLElement).style?.transform ?? ""
+	const pxMatch = styleTransform.match(/translate(?:3d)?\(\s*(-?[\d.]+)px\s*,\s*(-?[\d.]+)px/i)
+	if (pxMatch) {
+		const tx = parseFloat(pxMatch[1])
+		const ty = parseFloat(pxMatch[2])
+		if (!Number.isNaN(tx) && !Number.isNaN(ty)) {
+			visCol = Math.max(0, Math.min(7, Math.floor((tx + cellW * 0.5) / cellW)))
+			visRow = Math.max(0, Math.min(7, Math.floor((ty + cellH * 0.5) / cellH)))
+		}
+	} else {
+		const pctMatch = styleTransform.match(/translate(?:3d)?\(\s*(-?[\d.]+)%\s*,\s*(-?[\d.]+)%/i)
+		if (pctMatch) {
+			const px = parseFloat(pctMatch[1])
+			const py = parseFloat(pctMatch[2])
+			if (!Number.isNaN(px) && !Number.isNaN(py)) {
+				visCol = Math.max(0, Math.min(7, Math.round(px / 100)))
+				visRow = Math.max(0, Math.min(7, Math.round(py / 100)))
+			}
+		}
+	}
+
+	if (visCol < 0 || visRow < 0) {
+		const er = el.getBoundingClientRect()
+		if (er.width <= 0 || er.height <= 0) return null
+		const cx = er.left + er.width / 2 - rect.left
+		const cy = er.top + er.height / 2 - rect.top
+		visCol = Math.max(0, Math.min(7, Math.floor(cx / cellW)))
+		visRow = Math.max(0, Math.min(7, Math.floor(cy / cellH)))
+	}
+
 	const flipped = !!(
 		board.closest(".orientation-black") ||
 		board.classList.contains("orientation-black") ||
@@ -228,7 +257,7 @@ const getCgSquareFromEl = (el: Element, board: Element): string | null => {
 
 const findSquareNodesBoard = (): { board: HTMLElement; squares: { el: Element; sq: string }[] } | null => {
 	const roots = getAllRoots()
-	const sqSelector = "[data-square], [data-squareid], [data-sq], [data-coord]"
+	const sqSelector = "[data-square], [data-squareid], [data-sq], [data-coord], [data-cell]"
 	let bestBoard: HTMLElement | null = null
 	let bestSquares: { el: Element; sq: string }[] = []
 	let bestArea = 0
@@ -245,6 +274,7 @@ const findSquareNodesBoard = (): { board: HTMLElement; squares: { el: Element; s
 				node.getAttribute("data-squareid") ??
 				node.getAttribute("data-sq") ??
 				node.getAttribute("data-coord") ??
+				node.getAttribute("data-cell") ??
 				""
 			const numSq = sqNameToNumeric(raw)
 			if (!numSq) continue
@@ -327,6 +357,18 @@ const findActiveBoardInfo = ():
 
 export const getActiveBoardElement = (): HTMLElement | null => findActiveBoardInfo()?.board ?? null
 
+export const hasCanvasBoard = (): boolean => {
+	for (const root of getAllRoots()) {
+		for (const el of Array.from(root.querySelectorAll("canvas"))) {
+			const r = el.getBoundingClientRect()
+			if (r.width >= 180 && r.height >= 180 && Math.abs(r.width - r.height) < r.width * 0.25) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 /**
  * Automatically detects whether White or Black pieces sit at the bottom of the visible board
  * using explicit orientation classes first, then square/piece Y-coordinates as a universal fallback.
@@ -399,7 +441,13 @@ const getLichessPieceMap = (board: Element): Record<string, string> => {
 	const map: Record<string, string> = {}
 	const pieces = board.querySelectorAll("piece")
 	for (const el of Array.from(pieces)) {
-		if (el.classList.contains("ghost") || el.classList.contains("dragging")) continue
+		if (
+			el.classList.contains("ghost") ||
+			el.classList.contains("dragging") ||
+			el.classList.contains("fading")
+		) {
+			continue
+		}
 		const color = el.classList.contains("white") ? "w" : el.classList.contains("black") ? "b" : null
 		if (!color) continue
 		let roleChar: string | null = null

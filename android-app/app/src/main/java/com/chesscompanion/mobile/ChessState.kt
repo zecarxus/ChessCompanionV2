@@ -207,8 +207,139 @@ class ChessState {
 			}
 		}
 
+		// 3. Fast 3-ply catchup when opened after move 2 (e.g. 1. e4 e5 2. Nf3) or fast premove sequences.
+		if (baseOccMismatch in 2..12) {
+			val match3 = search3Ply(occ, isWhite, ignoreMask, baseScore)
+			if (match3 != null) {
+				for (m in match3) applyMove(m.first, m.second)
+				return match3.map { "${it.first}${it.second}" }
+			}
+		}
+
+		// 4. Self-heal from 1–2 recent mis-tracked moves by checking rollback + 1-ply/2-ply re-match.
+		if (history.isNotEmpty() && baseOccMismatch >= 1) {
+			val backupFen = savedFen
+			val backupHist = history.toList()
+			for (stepsBack in 1..minOf(2, backupHist.size)) {
+				loadFen(backupFen)
+				history.clear()
+				history.addAll(backupHist)
+				repeat(stepsBack) { undo() }
+
+				val healed = match1Or2PlyExact(occ, isWhite, ignoreMask)
+				if (healed != null) {
+					for (m in healed) applyMove(m.first, m.second)
+					return healed.map { "${it.first}${it.second}" }
+				}
+			}
+			// Restore if rollback couldn't find an exact clean match
+			loadFen(backupFen)
+			history.clear()
+			history.addAll(backupHist)
+		}
+
 		// Intentionally do NOT apply speculative fallback moves — corrupted state causes permanent desync.
 		return emptyList()
+	}
+
+	private fun collectMismatchedSquares(
+		occ: BooleanArray,
+		isWhite: BooleanArray,
+		ignoreMask: BooleanArray,
+	): HashSet<String> {
+		val mismatched = HashSet<String>()
+		for (i in 0 until 64) {
+			if (i < ignoreMask.size && ignoreMask[i]) continue
+			val r = i / 8
+			val c = i % 8
+			val expectedOcc = board[r][c] != '.'
+			val expectedWhite = board[r][c] in 'A'..'Z'
+			if (occ[i] != expectedOcc || (expectedOcc && isWhite[i] != expectedWhite)) {
+				mismatched.add(rcToSquare(r, c))
+			}
+		}
+		return mismatched
+	}
+
+	private fun search3Ply(
+		occ: BooleanArray,
+		isWhite: BooleanArray,
+		ignoreMask: BooleanArray,
+		baseScore: Int,
+	): List<Pair<String, String>>? {
+		val savedFen = toFen()
+		val savedHist = history.size
+		val mismatched = collectMismatchedSquares(occ, isWhite, ignoreMask)
+		if (mismatched.isEmpty()) return null
+
+		val moves1 = generatePseudoLegalMoves().filter { it.first in mismatched || it.second in mismatched }
+		var bestTriple: List<Pair<String, String>>? = null
+		var bestScore = Int.MAX_VALUE
+
+		for (m1 in moves1.take(14)) {
+			if (!applyMove(m1.first, m1.second)) continue
+			val fen1 = toFen()
+			val hist1 = history.size
+			val moves2 = generatePseudoLegalMoves().filter { it.first in mismatched || it.second in mismatched }
+			for (m2 in moves2.take(14)) {
+				if (!applyMove(m2.first, m2.second)) continue
+				val fen2 = toFen()
+				val hist2 = history.size
+				val moves3 = generatePseudoLegalMoves().filter { it.first in mismatched || it.second in mismatched }
+				for (m3 in moves3.take(14)) {
+					if (!applyMove(m3.first, m3.second)) continue
+					val o = countOccMismatch(occ, ignoreMask)
+					val s = occupancyScore(occ, isWhite, ignoreMask)
+					restoreTemp(fen2, hist2)
+					if (o == 0 && s < baseScore && s < bestScore) {
+						bestScore = s
+						bestTriple = listOf(m1, m2, m3)
+						if (s == 0) {
+							restoreTemp(savedFen, savedHist)
+							return bestTriple
+						}
+					}
+				}
+				restoreTemp(fen1, hist1)
+			}
+			restoreTemp(savedFen, savedHist)
+		}
+		return bestTriple
+	}
+
+	private fun match1Or2PlyExact(
+		occ: BooleanArray,
+		isWhite: BooleanArray,
+		ignoreMask: BooleanArray,
+	): List<Pair<String, String>>? {
+		val savedFen = toFen()
+		val savedHist = history.size
+		val moves1 = generatePseudoLegalMoves()
+		for (m1 in moves1) {
+			if (!applyMove(m1.first, m1.second)) continue
+			val s = occupancyScore(occ, isWhite, ignoreMask)
+			val o = countOccMismatch(occ, ignoreMask)
+			restoreTemp(savedFen, savedHist)
+			if (o == 0 && s <= 1) return listOf(m1)
+		}
+		val mismatched = collectMismatchedSquares(occ, isWhite, ignoreMask)
+		for (m1 in moves1.filter { it.first in mismatched || it.second in mismatched }) {
+			if (!applyMove(m1.first, m1.second)) continue
+			val fen1 = toFen()
+			val hist1 = history.size
+			for (m2 in generatePseudoLegalMoves().filter { it.first in mismatched || it.second in mismatched }) {
+				if (!applyMove(m2.first, m2.second)) continue
+				val s = occupancyScore(occ, isWhite, ignoreMask)
+				val o = countOccMismatch(occ, ignoreMask)
+				restoreTemp(fen1, hist1)
+				if (o == 0 && s <= 1) {
+					restoreTemp(savedFen, savedHist)
+					return listOf(m1, m2)
+				}
+			}
+			restoreTemp(savedFen, savedHist)
+		}
+		return null
 	}
 
 	/**
@@ -289,6 +420,12 @@ class ChessState {
 		}
 		return mismatches
 	}
+
+	fun hasCleanScreenMatch(
+		occ: BooleanArray,
+		isWhite: BooleanArray,
+		ignoreMask: BooleanArray = EMPTY_IGNORE,
+	): Boolean = occupancyScore(occ, isWhite, ignoreMask) <= 2 && countOccMismatch(occ, ignoreMask) == 0
 
 	private fun occupancyScore(
 		occ: BooleanArray,
