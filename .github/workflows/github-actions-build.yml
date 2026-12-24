@@ -1,8 +1,6 @@
-name: Build and Release
+name: Build and Release (Legacy Extension)
 on:
-  push:
-    branches:
-      - master
+  workflow_dispatch:
 
 jobs:
   build:

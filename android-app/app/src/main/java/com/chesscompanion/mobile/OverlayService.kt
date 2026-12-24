@@ -442,8 +442,22 @@ class OverlayService : Service() {
 			setTextColor(Color.WHITE)
 			layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
 		}
-		val hideBtn = smallButton("Hide") { togglePanel() }
-		val closeBtn = smallButton("Exit") { stopSelf() }
+		val hideBtn = smallButton("Hide") { togglePanel() }.apply {
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+			).apply {
+				leftMargin = dp(4f)
+			}
+		}
+		val closeBtn = smallButton("Exit") { stopSelf() }.apply {
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+			).apply {
+				leftMargin = dp(4f)
+			}
+		}
 		dragBar.addView(title)
 		dragBar.addView(hideBtn)
 		dragBar.addView(closeBtn)
@@ -609,6 +623,13 @@ class OverlayService : Service() {
 		}.apply {
 			background = roundedBg(Color.rgb(16, 185, 129), 8f)
 			setTextColor(Color.rgb(11, 13, 16))
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.MATCH_PARENT,
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+			).apply {
+				topMargin = dp(6f)
+				bottomMargin = dp(4f)
+			}
 		}
 		root.addView(startBtn)
 
