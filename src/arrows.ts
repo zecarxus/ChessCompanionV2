@@ -23,6 +23,17 @@ const marker = `
 >
 	<path d="M 0 0 L 10 5 L 0 10 z" fill="#10b981" />
 </marker>
+<marker
+	id="arrow-opp"
+	viewBox="0 0 10 10"
+	refX="5"
+	refY="5"
+	markerWidth="5"
+	markerHeight="2.5"
+	orient="auto-start-reverse"
+>
+	<path d="M 0 0 L 10 5 L 0 10 z" fill="#0ea5e9" />
+</marker>
 `
 
 export interface ArrowDrawItem {
@@ -30,6 +41,7 @@ export interface ArrowDrawItem {
 	to: string
 	opacity: number
 	isBest: boolean
+	isOpponentTurn?: boolean
 }
 
 const isWhitePerspective = () => document.getElementById("cc-current-color")?.innerText !== "Black"
@@ -82,10 +94,12 @@ const buildSquareBoxNodes = (doc: Document, notation: string, fill: string, stro
 const buildArrowLine = (doc: Document, item: ArrowDrawItem): SVGLineElement => {
 	const [start, end] = moveArrowHeads(notationToCoords(item.from), notationToCoords(item.to), 5, 2.5)
 	const arrow = doc.createElementNS("http://www.w3.org/2000/svg", "line")
+	const bestColor = item.isOpponentTurn ? "#0ea5e9" : "#10b981"
+	const bestMarker = item.isOpponentTurn ? "url(#arrow-opp)" : "url(#arrow-best)"
 	arrow.setAttribute("opacity", `${item.opacity}`)
-	arrow.setAttribute("marker-end", item.isBest ? "url(#arrow-best)" : "url(#arrow)")
+	arrow.setAttribute("marker-end", item.isBest ? bestMarker : "url(#arrow)")
 	arrow.setAttribute("stroke-width", item.isBest ? "2.1" : "1.8")
-	arrow.setAttribute("stroke", item.isBest ? "#10b981" : "#0f172a")
+	arrow.setAttribute("stroke", item.isBest ? bestColor : "#0f172a")
 	arrow.setAttribute("stroke-linecap", "round")
 	arrow.setAttribute("x1", `${start[0]}`)
 	arrow.setAttribute("y1", `${start[1]}`)
@@ -105,7 +119,7 @@ let lastSignature = ""
 export const renderArrows = (items: ArrowDrawItem[]) => {
 	if (!arrows) return
 	const perspective = isWhitePerspective() ? "W" : "B"
-	const sig = `${perspective}|${items.map((it) => `${it.from}${it.to}:${it.opacity.toFixed(2)}:${it.isBest ? 1 : 0}`).join(",")}`
+	const sig = `${perspective}|${items.map((it) => `${it.from}${it.to}:${it.opacity.toFixed(2)}:${it.isBest ? 1 : 0}:${it.isOpponentTurn ? 1 : 0}`).join(",")}`
 	if (sig === lastSignature) return
 	lastSignature = sig
 
@@ -113,18 +127,20 @@ export const renderArrows = (items: ArrowDrawItem[]) => {
 	const frag = doc.createDocumentFragment()
 	if (defsEl) frag.appendChild(defsEl)
 
-	// Draw red/green highlight boxes behind all arrows first.
+	// Draw highlight boxes behind all arrows first.
 	const best = items.find((it) => it.isBest)
 	if (best) {
+		const destFill = best.isOpponentTurn ? "rgba(14, 165, 233, 0.24)" : "rgba(16, 185, 129, 0.25)"
+		const destStroke = best.isOpponentTurn ? "#0ea5e9" : "#10b981"
 		for (const el of buildSquareBoxNodes(doc, best.from, "rgba(239, 68, 68, 0.25)", "#ef4444")) {
 			frag.appendChild(el)
 		}
-		for (const el of buildSquareBoxNodes(doc, best.to, "rgba(16, 185, 129, 0.25)", "#10b981")) {
+		for (const el of buildSquareBoxNodes(doc, best.to, destFill, destStroke)) {
 			frag.appendChild(el)
 		}
 	}
 
-	// Render alternatives first, best emerald arrow last on top.
+	// Render alternatives first, best arrow last on top.
 	for (const item of items) {
 		frag.appendChild(buildArrowLine(doc, item))
 	}

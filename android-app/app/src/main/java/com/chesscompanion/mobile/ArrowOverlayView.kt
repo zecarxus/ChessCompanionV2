@@ -19,6 +19,7 @@ class ArrowOverlayView(context: Context) : View(context) {
 	private var sideColor: SideColor = SideColor.WHITE
 	private var hidden: Boolean = false
 	private var showGridGuide: Boolean = false
+	private var opponentTurn: Boolean = false
 	private var lastDrawSignature: String = ""
 
 	// Reusable drawing state to avoid allocations inside onDraw()
@@ -82,6 +83,7 @@ class ArrowOverlayView(context: Context) : View(context) {
 		perspective: SideColor,
 		isHidden: Boolean,
 		showGuide: Boolean = false,
+		isOpponentTurn: Boolean = false,
 	) {
 		val deduped = if (evalLines.isEmpty() || maxArrows <= 0) {
 			emptyList()
@@ -112,6 +114,7 @@ class ArrowOverlayView(context: Context) : View(context) {
 		sigBuilder.append('|').append(if (isHidden) '1' else '0')
 			.append(if (showGuide) '1' else '0')
 			.append(if (perspective == SideColor.WHITE) 'W' else 'B')
+			.append(if (isOpponentTurn) 'O' else 'M')
 			.append('|')
 		val best = deduped.firstOrNull()
 		if (best != null) {
@@ -132,6 +135,7 @@ class ArrowOverlayView(context: Context) : View(context) {
 		sideColor = perspective
 		hidden = isHidden
 		showGridGuide = showGuide
+		opponentTurn = isOpponentTurn
 		postInvalidate()
 	}
 
@@ -239,7 +243,8 @@ class ArrowOverlayView(context: Context) : View(context) {
 				haloPaint.alpha = (alpha * 0.28f).toInt()
 				canvas.drawLine(sx, sy, bx, by, haloPaint)
 
-				val arrowColor = if (isBest) Color.rgb(16, 185, 129) else Color.rgb(17, 24, 39)
+				val bestAccent = if (opponentTurn) Color.rgb(14, 165, 233) else Color.rgb(16, 185, 129)
+				val arrowColor = if (isBest) bestAccent else Color.rgb(17, 24, 39)
 				shaftPaint.color = arrowColor
 				shaftPaint.alpha = alpha
 				shaftPaint.strokeWidth = strokeW

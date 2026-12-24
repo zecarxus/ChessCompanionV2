@@ -2,8 +2,13 @@ package com.chesscompanion.mobile
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.PixelFormat
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
+import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -27,9 +32,11 @@ class StockfishEngine(
 ) {
 	private val mainHandler = Handler(Looper.getMainLooper())
 	private var webView: WebView? = null
+	private var attachedWindowManager: WindowManager? = null
 	private var ready = false
 	private var pendingCommand: String? = null
 	@Volatile private var activeSearchId: Int = 0
+	@Volatile private var activeClientTag: Int = 0
 
 	private val engineHostHtml = """
 		<!doctype html>
@@ -51,6 +58,13 @@ class StockfishEngine(
 			var lastEmitMs = 0;
 			var lastEmitDepth = 0;
 			var searchStartMs = 0;
+			var readyWatchdog = null;
+			var stallWatchdog = null;
+
+			function clearWatchdogs() {
+				if (readyWatchdog) { clearTimeout(readyWatchdog); readyWatchdog = null; }
+				if (stallWatchdog) { clearTimeout(stallWatchdog); stallWatchdog = null; }
+			}
 
 			function formatEval(cp, mate) {
 				if (mate !== null) return "M" + mate;
@@ -99,6 +113,7 @@ class StockfishEngine(
 				lastEmitDepth = maxSeenDepth;
 				window.StockfishBridge.onEvalUpdate(JSON.stringify({
 					searchId: activeSearchId,
+					tag: activeClientTag,
 					fen: currentFen,
 					depth: maxSeenDepth,
 					evaluation: top.evaluation,
@@ -108,11 +123,15 @@ class StockfishEngine(
 				}));
 			}
 
+			var activeClientTag = 0;
+
 			function launchPendingSearch() {
 				if (!worker || !pendingSearch) return;
+				clearWatchdogs();
 				var s = pendingSearch;
 				pendingSearch = null;
 				activeSearchId = s.searchId;
+				activeClientTag = s.tag || 0;
 				linesMap = {};
 				maxSeenDepth = 0;
 				lastEmitMs = 0;
@@ -133,9 +152,16 @@ class StockfishEngine(
 				} else {
 					worker.postMessage("go infinite");
 				}
+				stallWatchdog = setTimeout(function() {
+					if (activeSearchId === s.searchId && maxSeenDepth === 0) {
+						pendingSearch = s;
+						createWorker(workerSource === "wasm" ? "asm" : workerSource);
+					}
+				}, 1500);
 			}
 
 			function createWorker(desiredSource) {
+				clearWatchdogs();
 				if (worker) {
 					try { worker.terminate(); } catch (e) {}
 					worker = null;
@@ -171,18 +197,23 @@ class StockfishEngine(
 						return;
 					}
 					if (raw === "readyok") {
+						clearWatchdogs();
 						workerReady = true;
 						if (pendingSearch) launchPendingSearch();
 						return;
 					}
 					if (raw.startsWith("bestmove ")) {
-						if (activeSearchId === currentSearchId) emitUpdate(true);
+						if (activeSearchId === currentSearchId) {
+							clearWatchdogs();
+							emitUpdate(true);
+						}
 						return;
 					}
 					if (!workerReady || activeSearchId !== currentSearchId) return;
 
 					var parsed = parseInfo(raw);
 					if (!parsed || parsed.multipv > currentMultiPv) return;
+					if (stallWatchdog) { clearTimeout(stallWatchdog); stallWatchdog = null; }
 
 					var sign = currentTurn === "w" ? 1 : -1;
 					var wCp = parsed.cp !== null ? parsed.cp * sign : null;
@@ -205,9 +236,15 @@ class StockfishEngine(
 				};
 
 				worker.postMessage("uci");
+				readyWatchdog = setTimeout(function() {
+					if (!workerReady && pendingSearch) {
+						createWorker(desiredSource === "wasm" ? "asm" : "asm");
+					}
+				}, 1800);
 			}
 
 			window.ccStop = function() {
+				clearWatchdogs();
 				currentSearchId++;
 				activeSearchId = 0;
 				pendingSearch = null;
@@ -225,10 +262,12 @@ class StockfishEngine(
 				workerReady = false;
 			};
 
-			window.ccAnalyze = function(searchId, fen, turn, engineMode, multiPv, maxDepth) {
+			window.ccAnalyze = function(searchId, tag, fen, turn, engineMode, multiPv, maxDepth) {
+				clearWatchdogs();
 				currentSearchId = searchId;
 				pendingSearch = {
 					searchId: searchId,
+					tag: tag || 0,
 					fen: fen,
 					turn: turn,
 					multiPv: multiPv,
@@ -241,11 +280,17 @@ class StockfishEngine(
 					return;
 				}
 
-				// Reuse existing worker cleanly: stop current search and sync on readyok.
+				// Reuse existing worker cleanly; auto-restart if readyok doesn't return within 750ms.
 				try {
 					activeSearchId = 0;
+					workerReady = false;
 					worker.postMessage("stop");
 					worker.postMessage("isready");
+					readyWatchdog = setTimeout(function() {
+						if (currentSearchId === searchId && pendingSearch) {
+							createWorker(desiredSource);
+						}
+					}, 750);
 				} catch (e) {
 					createWorker(desiredSource);
 				}
@@ -257,25 +302,61 @@ class StockfishEngine(
 	""".trimIndent()
 
 	@SuppressLint("SetJavaScriptEnabled")
-	private fun ensureWebView() {
-		if (webView != null) return
-		val wv = WebView(context).apply {
+	private fun ensureWebView(): WebView {
+		webView?.let { return it }
+		val themedCtx = if (context is android.app.Activity) {
+			context
+		} else {
+			android.view.ContextThemeWrapper(context, R.style.Theme_ChessCompanion)
+		}
+		val wv = WebView(themedCtx).apply {
+			alpha = 0f
 			settings.javaScriptEnabled = true
 			settings.domStorageEnabled = true
-			settings.cacheMode = WebSettings.LOAD_NO_CACHE
+			settings.cacheMode = WebSettings.LOAD_DEFAULT
 			addJavascriptInterface(Bridge(), "StockfishBridge")
 			webViewClient = object : WebViewClient() {
+				override fun onRenderProcessGone(
+					view: WebView?,
+					detail: android.webkit.RenderProcessGoneDetail?,
+				): Boolean {
+					ready = false
+					pendingCommand = null
+					val wm = attachedWindowManager
+					attachedWindowManager = null
+					if (wm != null && view != null) {
+						try { wm.removeView(view) } catch (_: Throwable) {}
+					}
+					if (webView === view) {
+						webView = null
+					}
+					try { view?.destroy() } catch (_: Throwable) {}
+					return true
+				}
+
 				override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
 					val url = request?.url ?: return null
 					if (url.host == "local.chesscompanion" && url.path?.startsWith("/__cc_engine__/") == true) {
 						val fileName = url.lastPathSegment ?: return null
+						val isWasm = fileName.endsWith(".wasm")
 						val mime = when {
-							fileName.endsWith(".wasm") -> "application/wasm"
+							isWasm -> "application/wasm"
 							fileName.endsWith(".js") -> "application/javascript"
 							else -> "application/octet-stream"
 						}
+						val headers = mapOf(
+							"Access-Control-Allow-Origin" to "*",
+							"Cache-Control" to "public, max-age=86400",
+						)
 						return try {
-							WebResourceResponse(mime, "UTF-8", context.assets.open("engine/$fileName"))
+							WebResourceResponse(
+								mime,
+								if (isWasm) null else "UTF-8",
+								200,
+								"OK",
+								headers,
+								context.assets.open("engine/$fileName"),
+							)
 						} catch (_: Exception) {
 							null
 						}
@@ -284,6 +365,9 @@ class StockfishEngine(
 						return WebResourceResponse(
 							"text/html",
 							"UTF-8",
+							200,
+							"OK",
+							mapOf("Access-Control-Allow-Origin" to "*"),
 							ByteArrayInputStream(engineHostHtml.toByteArray(Charsets.UTF_8)),
 						)
 					}
@@ -293,6 +377,71 @@ class StockfishEngine(
 		}
 		webView = wv
 		wv.loadUrl("https://local.chesscompanion/engine_host.html")
+		return wv
+	}
+
+	/**
+	 * Attaches this engine's 1x1 invisible WebView to an Activity FrameLayout so Chromium keeps
+	 * the renderer and WebAssembly Stockfish worker at full foreground priority (never throttled).
+	 */
+	fun attachToContainer(parent: ViewGroup) {
+		mainHandler.post {
+			try {
+				val wv = ensureWebView()
+				if (wv.parent == null) {
+					parent.addView(wv, 0, ViewGroup.LayoutParams(1, 1))
+				}
+				wv.onResume()
+				wv.resumeTimers()
+			} catch (_: Throwable) {}
+		}
+	}
+
+	/**
+	 * Attaches this engine's 1x1 invisible WebView as a non-touchable overlay window for Service use.
+	 */
+	fun attachOverlay(wm: WindowManager) {
+		mainHandler.post {
+			try {
+				val wv = ensureWebView()
+				if (wv.parent == null) {
+					attachedWindowManager = wm
+					val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+						WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+					} else {
+						@Suppress("DEPRECATION")
+						WindowManager.LayoutParams.TYPE_PHONE
+					}
+					val params = WindowManager.LayoutParams(
+						1,
+						1,
+						type,
+						WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+						PixelFormat.TRANSLUCENT,
+					).apply {
+						gravity = Gravity.TOP or Gravity.START
+						x = 0
+						y = 0
+					}
+					try {
+						wm.addView(wv, params)
+					} catch (_: Throwable) {
+						attachedWindowManager = null
+					}
+				}
+				wv.onResume()
+				wv.resumeTimers()
+			} catch (_: Throwable) {}
+		}
+	}
+
+	fun onResume() {
+		mainHandler.post {
+			try {
+				webView?.onResume()
+				webView?.resumeTimers()
+			} catch (_: Throwable) {}
+		}
 	}
 
 	fun analyze(
@@ -300,12 +449,16 @@ class StockfishEngine(
 		engineMode: EngineMode,
 		multiLines: Int,
 		maxDepth: Int,
+		clientTag: Int = 0,
 	) {
 		val searchId = ++activeSearchId
+		activeClientTag = clientTag
 		val turn = fen.split(" ").getOrNull(1) ?: "w"
-		val js = "window.ccAnalyze($searchId, ${JSONObject.quote(fen)}, ${JSONObject.quote(turn)}, ${JSONObject.quote(engineMode.label)}, $multiLines, $maxDepth);"
+		val js = "window.ccAnalyze($searchId, $clientTag, ${JSONObject.quote(fen)}, ${JSONObject.quote(turn)}, ${JSONObject.quote(engineMode.label)}, $multiLines, $maxDepth);"
 		mainHandler.post {
-			ensureWebView()
+			val wv = ensureWebView()
+			wv.onResume()
+			wv.resumeTimers()
 			if (ready) {
 				webView?.evaluateJavascript(js, null)
 			} else {
@@ -324,12 +477,22 @@ class StockfishEngine(
 
 	fun destroy() {
 		activeSearchId++
-		mainHandler.post {
+		val cleanup = Runnable {
 			pendingCommand = null
 			ready = false
 			webView?.evaluateJavascript("if (window.ccDestroy) window.ccDestroy();", null)
+			val wm = attachedWindowManager
+			attachedWindowManager = null
+			if (wm != null && webView != null) {
+				try { wm.removeView(webView) } catch (_: Exception) {}
+			}
 			webView?.destroy()
 			webView = null
+		}
+		if (Looper.myLooper() == Looper.getMainLooper()) {
+			cleanup.run()
+		} else {
+			mainHandler.post(cleanup)
 		}
 	}
 
@@ -377,6 +540,7 @@ class StockfishEngine(
 					bestMove = obj.optString("bestMove", "N/A"),
 					source = obj.optString("source", "wasm"),
 					lines = lines,
+					tag = obj.optInt("tag", 0),
 				)
 				mainHandler.post {
 					if (sid == activeSearchId) onUpdate(result)

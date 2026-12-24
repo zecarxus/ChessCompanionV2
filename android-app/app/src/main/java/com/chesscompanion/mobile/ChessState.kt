@@ -148,8 +148,8 @@ class ChessState {
 			}
 		}
 
-		// Accept exact 1-ply legal move immediately (0 occupancy mismatch, <= 2 color noise squares).
-		if (bestMove1 != null && bestOcc1 == 0 && bestScore1 <= 2 && bestScore1 < baseScore) {
+		// Accept exact 1-ply legal move immediately (0 occupancy mismatch, <= 4 color noise squares).
+		if (bestMove1 != null && bestOcc1 == 0 && bestScore1 <= 4 && bestScore1 + 2 <= baseScore) {
 			applyMove(bestMove1.first, bestMove1.second)
 			return listOf("${bestMove1.first}${bestMove1.second}")
 		}
@@ -183,7 +183,7 @@ class ChessState {
 				restoreTemp(savedFen, savedHistorySize)
 			}
 
-			if (bestPair != null && bestPairOcc == 0 && bestPairScore <= 2) {
+			if (bestPair != null && bestPairOcc == 0 && bestPairScore <= 3) {
 				val (m1, m2) = bestPair
 				applyMove(m1.first, m1.second)
 				applyMove(m2.first, m2.second)
@@ -409,7 +409,7 @@ class ChessState {
 		occ: BooleanArray,
 		isWhite: BooleanArray,
 		ignoreMask: BooleanArray = EMPTY_IGNORE,
-	): Boolean = occupancyScore(occ, isWhite, ignoreMask) <= 2 && countOccMismatch(occ, ignoreMask) == 0
+	): Boolean = occupancyScore(occ, isWhite, ignoreMask) <= 4 && countOccMismatch(occ, ignoreMask) == 0
 
 	private fun occupancyScore(
 		occ: BooleanArray,

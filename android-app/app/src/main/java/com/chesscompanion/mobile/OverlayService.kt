@@ -28,7 +28,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -98,13 +97,16 @@ class OverlayService : Service() {
 	private var modeText: TextView? = null
 	private var engineText: TextView? = null
 	private var colorText: TextView? = null
+	private var turnFilterText: TextView? = null
 	private var multiLineText: TextView? = null
 	private var maxDepthText: TextView? = null
 	private var startBtn: Button? = null
 	private var hideArrowsBtn: Button? = null
-	private var fenInputView: EditText? = null
+	private var fenDisplayView: TextView? = null
 	private var whiteBtn: Button? = null
 	private var blackBtn: Button? = null
+	private var turnsBothBtn: Button? = null
+	private var turnsMineBtn: Button? = null
 
 	private fun dp(v: Float): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -143,7 +145,7 @@ class OverlayService : Service() {
 	}
 
 	override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-		if (intent?.action == ACTION_STOP) {
+		if (intent?.action == ACTION_STOP || (intent == null && mediaProjection == null)) {
 			stopSelf()
 			return START_NOT_STICKY
 		}
@@ -169,8 +171,9 @@ class OverlayService : Service() {
 			intent?.getParcelableExtra(EXTRA_RESULT_DATA)
 		}
 
-		if (mediaProjection == null && resultCode == Activity.RESULT_OK && resultData != null) {
+		if (resultCode == Activity.RESULT_OK && resultData != null) {
 			try {
+				mediaProjection?.stop()
 				val projMgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
 				mediaProjection = projMgr.getMediaProjection(resultCode, resultData)
 			} catch (e: Exception) {
@@ -180,12 +183,15 @@ class OverlayService : Service() {
 
 		try {
 			setupOverlays()
+			if (mediaProjection != null && resultCode == Activity.RESULT_OK && resultData != null) {
+				scanner?.attachAndStart(mediaProjection!!)
+			}
 		} catch (e: Exception) {
 			Toast.makeText(this, "Could not show overlay: ${e.message}", Toast.LENGTH_LONG).show()
 			stopSelf()
 			return START_NOT_STICKY
 		}
-		return START_STICKY
+		return START_NOT_STICKY
 	}
 
 	override fun onConfigurationChanged(newConfig: Configuration) {
@@ -246,6 +252,7 @@ class OverlayService : Service() {
 		settings.gameMode = if (p.getString("mode", "Standard") == "FEN") GameMode.FEN else GameMode.STANDARD
 		settings.engineMode = if (p.getString("engine", "Single") == "ASM") EngineMode.ASM else EngineMode.SINGLE
 		settings.sideColor = if (p.getString("color", "White") == "Black") SideColor.BLACK else SideColor.WHITE
+		settings.turnFilter = if (p.getString("turn_filter", "Both") == "Mine") TurnFilter.MINE else TurnFilter.BOTH
 		settings.multiLines = p.getInt("multilines", 3).coerceIn(1, 5)
 		settings.maxDepth = p.getInt("maxdepth", -1)
 		settings.arrowsHidden = p.getBoolean("hidden", false)
@@ -266,6 +273,7 @@ class OverlayService : Service() {
 			putString("mode", settings.gameMode.label)
 			putString("engine", settings.engineMode.label)
 			putString("color", settings.sideColor.label)
+			putString("turn_filter", settings.turnFilter.label)
 			putInt("multilines", settings.multiLines)
 			putInt("maxdepth", settings.maxDepth)
 			putBoolean("hidden", settings.arrowsHidden)
@@ -307,6 +315,7 @@ class OverlayService : Service() {
 
 	private fun setupOverlays() {
 		if (bubbleView != null) return
+		stockfish?.attachOverlay(windowManager)
 		val metrics = getScreenMetrics()
 		if (settings.boardBounds == null) {
 			val defaultSize = minOf(metrics.widthPixels, metrics.heightPixels).toFloat()
@@ -385,13 +394,14 @@ class OverlayService : Service() {
 		windowManager.addView(quickColor, quickColorParams)
 		updateQuickColorUi()
 
-		// 3. Draggable expandable control panel (initialize panelParams BEFORE buildControlPanel!)
+		// 3. Draggable expandable control panel (always non-focusable so games underneath never lose focus on Android 14!)
 		val panelWidth = (metrics.widthPixels * 0.88f).toInt().coerceAtMost(dp(340f))
 		panelParams = WindowManager.LayoutParams(
 			panelWidth,
 			WindowManager.LayoutParams.WRAP_CONTENT,
 			overlayWindowType(),
-			WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+			WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+				WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
 			PixelFormat.TRANSLUCENT,
 		).apply {
 			gravity = Gravity.TOP or Gravity.START
@@ -404,7 +414,7 @@ class OverlayService : Service() {
 		windowManager.addView(panelView, panelParams)
 		panelView?.post { pushOverlayExclusionRects() }
 
-		// 4. Instant background occupancy scanner wired to ChessState + auto-hide during opponent's turn
+		// 4. Instant background occupancy scanner wired to ChessState + continuous Both-Sides or Mine tracking
 		scanner = ScreenBoardScanner(
 			screenWidth = metrics.widthPixels,
 			screenHeight = metrics.heightPixels,
@@ -418,11 +428,13 @@ class OverlayService : Service() {
 
 					val applied = chessState.syncFromOccupancy(occ, isWhite, ignoreMask)
 					val fen = chessState.toFen()
+					val turnColor = chessState.getTurnColor()
+					val shouldAnalyze = settings.turnFilter == TurnFilter.BOTH || turnColor == settings.sideColor
 					if (applied.isNotEmpty()) {
 						consecutiveMismatchFrames = 0
 						isOutOfSync = false
 						updateBubbleState(active = true, outOfSync = false)
-						fenInputView?.setText(fen)
+						fenDisplayView?.text = fen
 						if (applied.first() == "RESET") {
 							statusText?.text = "New game detected — reset."
 						} else {
@@ -433,8 +445,12 @@ class OverlayService : Service() {
 						val mismatch = chessState.countOccMismatch(occ, ignoreMask)
 						val cleanMatch = chessState.hasCleanScreenMatch(occ, isWhite, ignoreMask)
 						val bestUci = lastEval?.lines?.firstOrNull()?.moves?.firstOrNull()
+						val evalTurnColor = lastEval?.fen?.split(" ")?.getOrNull(1)?.let {
+							if (it == "b") SideColor.BLACK else SideColor.WHITE
+						} ?: turnColor
 						val evalConsistent = bestUci == null ||
-							chessState.isMoveConsistentWithScreen(bestUci, settings.sideColor, occ, isWhite, ignoreMask)
+							evalTurnColor != turnColor ||
+							chessState.isMoveConsistentWithScreen(bestUci, evalTurnColor, occ, isWhite, ignoreMask)
 						if (mismatch >= 1 || !evalConsistent) {
 							if (!cleanMatch || !evalConsistent) {
 								consecutiveMismatchFrames++
@@ -455,9 +471,9 @@ class OverlayService : Service() {
 							consecutiveMismatchFrames = 0
 							isOutOfSync = false
 							updateBubbleState(active = true, outOfSync = false)
-							if (analyzingFen != fen && chessState.getTurnColor() == settings.sideColor) {
+							if (shouldAnalyze && analyzingFen != fen) {
 								evaluateIfMyTurn(fen)
-							} else if (chessState.getTurnColor() != settings.sideColor && analyzingFen != null) {
+							} else if (!shouldAnalyze && analyzingFen != null) {
 								evaluateIfMyTurn(fen)
 							}
 						}
@@ -504,6 +520,22 @@ class OverlayService : Service() {
 			onOrientationDetected = { detectedSide ->
 				serviceScope.launch {
 					applySideColorSelection(detectedSide, fromAuto = true)
+				}
+			},
+			onProjectionStopped = {
+				serviceScope.launch {
+					mediaProjection = null
+					isScanning = false
+					isOutOfSync = false
+					clearActiveEval()
+					updateBubbleState(active = false, outOfSync = false)
+					updateStartButton(false)
+					statusText?.text = "Capture stopped — reopen app & choose 'Entire screen'"
+					Toast.makeText(
+						this@OverlayService,
+						"Screen capture stopped. Re-start Screen Overlay and pick 'Entire screen'.",
+						Toast.LENGTH_LONG,
+					).show()
 				}
 			},
 		).also {
@@ -559,10 +591,34 @@ class OverlayService : Service() {
 		blackBtn?.setTextColor(if (isBlack) Color.rgb(11, 13, 16) else Color.WHITE)
 	}
 
+	private fun updateTurnFilterUi() {
+		val isBoth = settings.turnFilter == TurnFilter.BOTH
+		turnFilterText?.text = if (isBoth) "Arrows: Both sides (Green=You, Blue=Opp)" else "Arrows: My turn only"
+		turnsBothBtn?.background = roundedBg(if (isBoth) Color.rgb(16, 185, 129) else Color.rgb(46, 51, 58), 7f)
+		turnsBothBtn?.setTextColor(if (isBoth) Color.rgb(11, 13, 16) else Color.WHITE)
+		turnsMineBtn?.background = roundedBg(if (!isBoth) Color.rgb(16, 185, 129) else Color.rgb(46, 51, 58), 7f)
+		turnsMineBtn?.setTextColor(if (!isBoth) Color.rgb(11, 13, 16) else Color.WHITE)
+	}
+
+	private fun applyTurnFilterSelection(filter: TurnFilter) {
+		settings.turnFilter = filter
+		savePrefs()
+		updateTurnFilterUi()
+		analyzingFen = null
+		if (isScanning) {
+			evaluateIfMyTurn(chessState.toFen())
+		} else {
+			redrawArrows()
+		}
+	}
+
 	private fun applySideColorSelection(color: SideColor, fromAuto: Boolean) {
+		if (!fromAuto) {
+			scanner?.setManualOrientationLock(true)
+		}
 		if (settings.sideColor == color && fromAuto) return
 		settings.sideColor = color
-		colorText?.text = "Current color: ${color.label}"
+		colorText?.text = "Bottom side: ${color.label}"
 		lastScreenOcc = null
 		lastScreenWhite = null
 		lastScreenIgnore = null
@@ -576,7 +632,7 @@ class OverlayService : Service() {
 		statusText?.text = if (fromAuto) {
 			"Auto-detected ${color.label} at bottom."
 		} else {
-			"Switched to ${color.label}."
+			"Locked bottom side: ${color.label}."
 		}
 		analyzingFen = null
 		if (isScanning) {
@@ -699,8 +755,8 @@ class OverlayService : Service() {
 			),
 		)
 
-		// Perspective color
-		colorText = label("Current color: ${settings.sideColor.label}")
+		// Perspective color + Both-sides turn filter
+		colorText = label("Bottom side: ${settings.sideColor.label}")
 		root.addView(colorText)
 		val wBtn = smallButton("White") { applySideColorSelection(SideColor.WHITE, fromAuto = false) }
 		val bBtn = smallButton("Black") { applySideColorSelection(SideColor.BLACK, fromAuto = false) }
@@ -708,6 +764,15 @@ class OverlayService : Service() {
 		blackBtn = bBtn
 		root.addView(row(wBtn, bBtn))
 		updateQuickColorUi()
+
+		turnFilterText = label("Arrows: Both sides (Green=You, Blue=Opp)")
+		root.addView(turnFilterText)
+		val bTurnsBtn = smallButton("Both sides") { applyTurnFilterSelection(TurnFilter.BOTH) }
+		val mTurnsBtn = smallButton("My turn only") { applyTurnFilterSelection(TurnFilter.MINE) }
+		turnsBothBtn = bTurnsBtn
+		turnsMineBtn = mTurnsBtn
+		root.addView(row(bTurnsBtn, mTurnsBtn))
+		updateTurnFilterUi()
 
 		// Multi lines stepper + Overlay toggle
 		multiLineText = label("Multi lines: ${settings.multiLines}")
@@ -762,24 +827,22 @@ class OverlayService : Service() {
 		}
 		root.addView(slider)
 
-		// Optional FEN sync box
-		val fenInput = EditText(this).apply {
-			hint = "Position FEN (auto-tracked or paste)"
-			setTextColor(Color.WHITE)
-			setHintTextColor(Color.GRAY)
-			textSize = 10.5f
-			setText(chessState.toFen())
+		// Focus-safe FEN status readout (tap to copy; Paste FEN button below loads clipboard FEN without stealing game focus)
+		val fenDisplay = TextView(this).apply {
+			text = chessState.toFen()
+			textSize = 10f
+			setTextColor(Color.rgb(209, 213, 219))
+			background = roundedBg(Color.rgb(17, 19, 21), 6f)
+			setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+			maxLines = 2
+			setOnClickListener { copyToClipboard("FEN", chessState.toFen()) }
 		}
-		fenInputView = fenInput
-		root.addView(fenInput)
+		fenDisplayView = fenDisplay
+		root.addView(fenDisplay)
 
 		// Primary Start / Stop button with Stopping... state
 		startBtn = smallButton("Start hack") {
 			if (isStopping) return@smallButton
-			val entered = fenInput.text.toString().trim()
-			if (entered.isNotEmpty() && entered != chessState.toFen()) {
-				chessState.loadFen(entered)
-			}
 			if (isScanning) {
 				isStopping = true
 				startBtn?.text = "Stopping..."
@@ -838,9 +901,10 @@ class OverlayService : Service() {
 						consecutiveMismatchFrames = 0
 						updateBubbleState(active = isScanning, outOfSync = false)
 						val nextFen = chessState.toFen()
-						fenInput.setText(nextFen)
+						fenDisplay.text = nextFen
 						statusText?.text = "Turn flipped to ${if (parts[1] == "w") "White" else "Black"}."
 						analyzingFen = null
+						scanner?.forceEmitNextFrame()
 						if (isScanning) evaluateIfMyTurn(nextFen)
 					}
 				},
@@ -849,7 +913,7 @@ class OverlayService : Service() {
 						isOutOfSync = false
 						consecutiveMismatchFrames = 0
 						updateBubbleState(active = isScanning, outOfSync = false)
-						fenInput.setText(chessState.toFen())
+						fenDisplay.text = chessState.toFen()
 						statusText?.text = "Reverted last move."
 						scanner?.forceEmitNextFrame()
 						if (isScanning) evaluateIfMyTurn(chessState.toFen())
@@ -862,9 +926,9 @@ class OverlayService : Service() {
 					lastScreenOcc = null
 					lastScreenWhite = null
 					lastScreenIgnore = null
-					scanner?.resetAutoOrientation()
+					scanner?.resetAutoOrientation(unlock = true)
 					updateBubbleState(active = isScanning, outOfSync = false)
-					fenInput.setText(chessState.toFen())
+					fenDisplay.text = chessState.toFen()
 					statusText?.text = "Reset to start position."
 					scanner?.forceEmitNextFrame()
 					if (isScanning) evaluateIfMyTurn(chessState.toFen())
@@ -894,7 +958,7 @@ class OverlayService : Service() {
 						consecutiveMismatchFrames = 0
 						updateBubbleState(active = isScanning, outOfSync = false)
 						val nextFen = chessState.toFen()
-						fenInput.setText(nextFen)
+						fenDisplay.text = nextFen
 						statusText?.text = "Synced from pasted FEN."
 						analyzingFen = null
 						scanner?.forceEmitNextFrame()
@@ -993,7 +1057,8 @@ class OverlayService : Service() {
 	}
 
 	private fun evaluateIfMyTurn(fen: String) {
-		if (chessState.getTurnColor() != settings.sideColor) {
+		val isMyTurn = chessState.getTurnColor() == settings.sideColor
+		if (settings.turnFilter == TurnFilter.MINE && !isMyTurn) {
 			clearActiveEval()
 			bestMoveText?.text = "Best move: Waiting..."
 			depthText?.text = "Depth: —"
@@ -1011,8 +1076,13 @@ class OverlayService : Service() {
 		lastEval = null
 		redrawArrows()
 
+		val turnLabel = chessState.getTurnColor().label
+		val isOppTurn = chessState.getTurnColor() != settings.sideColor
+		val sideTag = if (isOppTurn) "Opp ($turnLabel)" else "Your ($turnLabel)"
+
 		// Run local Stockfish immediately so suggestions appear in milliseconds without waiting on network!
-		statusText?.text = "Analyzing (${settings.engineMode.label})..."
+		statusText?.text = "$sideTag — Analyzing (${settings.engineMode.label})..."
+		stockfish?.onResume()
 		stockfish?.analyze(
 			fen = fen,
 			engineMode = settings.engineMode,
@@ -1026,7 +1096,7 @@ class OverlayService : Service() {
 				LichessClient.fetchCloudEval(fen, settings.multiLines)
 			}
 			if (token != evalJobToken || !isScanning) return@launch
-			if (chessState.getTurnColor() != settings.sideColor) return@launch
+			if (settings.turnFilter == TurnFilter.MINE && chessState.getTurnColor() != settings.sideColor) return@launch
 
 			if (cloud != null && (settings.maxDepth == -1 || cloud.depth <= settings.maxDepth)) {
 				val currentDepth = lastEval?.depth ?: 0
@@ -1034,7 +1104,7 @@ class OverlayService : Service() {
 					stockfish?.stop()
 					lastEval = cloud
 					updateReadouts(cloud)
-					statusText?.text = "Cloud evaluation ready."
+					statusText?.text = "$sideTag — Cloud ready."
 					redrawArrows()
 				}
 			}
@@ -1042,7 +1112,12 @@ class OverlayService : Service() {
 	}
 
 	private fun updateReadouts(result: EvalResult) {
-		bestMoveText?.text = "Best move: ${result.bestMove}"
+		val isOppTurn = chessState.getTurnColor() != settings.sideColor
+		bestMoveText?.text = if (isOppTurn) {
+			"Opp move: ${result.bestMove}"
+		} else {
+			"Best move: ${result.bestMove}"
+		}
 		evalText?.text = "Eval (for white): ${result.evaluation}"
 		depthText?.text = if (result.source == "cloud") {
 			"Depth: ${result.depth} (cloud)"
@@ -1058,8 +1133,9 @@ class OverlayService : Service() {
 	}
 
 	private fun redrawArrows() {
-		val myTurn = chessState.getTurnColor() == settings.sideColor
-		var linesToDraw = if (isOutOfSync || !myTurn) emptyList() else (lastEval?.lines ?: emptyList())
+		val isOppTurn = chessState.getTurnColor() != settings.sideColor
+		val allowTurn = settings.turnFilter == TurnFilter.BOTH || !isOppTurn
+		var linesToDraw = if (isOutOfSync || !allowTurn) emptyList() else (lastEval?.lines ?: emptyList())
 		val bestUci = linesToDraw.firstOrNull()?.moves?.firstOrNull()
 		if (bestUci == null) {
 			linesToDraw = emptyList()
@@ -1081,6 +1157,7 @@ class OverlayService : Service() {
 			perspective = settings.sideColor,
 			isHidden = settings.arrowsHidden,
 			showGuide = !settings.arrowsHidden && isScanning,
+			isOpponentTurn = isOppTurn,
 		)
 	}
 

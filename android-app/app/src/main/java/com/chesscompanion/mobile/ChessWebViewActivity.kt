@@ -15,9 +15,11 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Message
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -95,6 +97,8 @@ class ChessWebViewActivity : AppCompatActivity() {
 	private var colorBtn: TextView? = null
 	private var nativeEngine: StockfishEngine? = null
 	@Volatile private var nativeSearchId: Int = 0
+	private var popupDialog: AlertDialog? = null
+	private var popupWebView: WebView? = null
 
 	private val overlayProjectionLauncher =
 		registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -148,7 +152,8 @@ class ChessWebViewActivity : AppCompatActivity() {
 		nativeEngine = StockfishEngine(
 			context = this,
 			onUpdate = { result ->
-				val sid = nativeSearchId
+				val sid = if (result.tag != 0) result.tag else nativeSearchId
+				if (sid != nativeSearchId) return@StockfishEngine
 				val linesArr = JSONArray()
 				for (line in result.lines) {
 					val mArr = JSONArray()
@@ -161,6 +166,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 				}
 				val payload = JSONObject()
 					.put("searchId", sid)
+					.put("fen", result.fen)
 					.put("depth", result.depth)
 					.put("evaluation", result.evaluation)
 					.put("lines", linesArr)
@@ -173,6 +179,39 @@ class ChessWebViewActivity : AppCompatActivity() {
 		val root = FrameLayout(this).apply {
 			setBackgroundColor(Color.rgb(17, 19, 21))
 		}
+		nativeEngine?.attachToContainer(root)
+
+		fun sanitizeUa(raw: String): String =
+			raw.replace("; wv)", ")").replace("Version/4.0 ", "")
+
+		fun handleExternalScheme(uri: Uri): Boolean {
+			val scheme = uri.scheme?.lowercase() ?: return true
+			if (scheme == "http" || scheme == "https") return false
+			if (scheme == "javascript" || scheme == "about" || scheme == "blob" || scheme == "data") return true
+			try {
+				val intent = if (scheme == "intent") {
+					Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+				} else {
+					Intent(Intent.ACTION_VIEW, uri)
+				}
+				intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+				startActivity(intent)
+			} catch (_: Exception) {
+				Toast.makeText(this, "Could not open $scheme link on this device.", Toast.LENGTH_SHORT).show()
+			}
+			return true
+		}
+
+		fun isAuthOrCaptchaHost(url: String?): Boolean {
+			val host = try { Uri.parse(url ?: "").host?.lowercase().orEmpty() } catch (_: Exception) { "" }
+			return host.contains("accounts.google.") ||
+				host.contains("oauth.telegram.") ||
+				host.contains("appleid.apple.") ||
+				host.contains("challenges.cloudflare.") ||
+				host.contains("facebook.com") ||
+				host.contains("discord.com") ||
+				host.contains("github.com")
+		}
 
 		webView = WebView(this).apply {
 			settings.javaScriptEnabled = true
@@ -184,11 +223,103 @@ class ChessWebViewActivity : AppCompatActivity() {
 			settings.loadWithOverviewMode = true
 			settings.mediaPlaybackRequiresUserGesture = false
 			settings.javaScriptCanOpenWindowsAutomatically = true
+			settings.setSupportMultipleWindows(true)
+			defaultUserAgent = sanitizeUa(settings.userAgentString)
+			settings.userAgentString = defaultUserAgent
 			CookieManager.getInstance().setAcceptCookie(true)
 			CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-			defaultUserAgent = settings.userAgentString
 			addJavascriptInterface(NativeBridge(), "ChessCompanionNative")
-			webChromeClient = WebChromeClient()
+			webChromeClient = object : WebChromeClient() {
+				override fun onCreateWindow(
+					view: WebView?,
+					isDialog: Boolean,
+					isUserGesture: Boolean,
+					resultMsg: Message?,
+				): Boolean {
+					val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+					popupDialog?.dismiss()
+					popupWebView?.destroy()
+
+					val child = WebView(this@ChessWebViewActivity).apply {
+						settings.javaScriptEnabled = true
+						settings.domStorageEnabled = true
+						settings.databaseEnabled = true
+						settings.cacheMode = WebSettings.LOAD_DEFAULT
+						settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+						settings.useWideViewPort = true
+						settings.loadWithOverviewMode = true
+						settings.javaScriptCanOpenWindowsAutomatically = true
+						settings.setSupportMultipleWindows(true)
+						settings.userAgentString = defaultUserAgent
+						isFocusable = true
+						isFocusableInTouchMode = true
+						CookieManager.getInstance().setAcceptCookie(true)
+						CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+						layoutParams = FrameLayout.LayoutParams(
+							ViewGroup.LayoutParams.MATCH_PARENT,
+							(resources.displayMetrics.heightPixels * 0.72f).toInt(),
+						)
+						webChromeClient = object : WebChromeClient() {
+							override fun onCloseWindow(window: WebView?) {
+								CookieManager.getInstance().flush()
+								popupDialog?.dismiss()
+								popupDialog = null
+								popupWebView?.destroy()
+								popupWebView = null
+							}
+						}
+						webViewClient = object : WebViewClient() {
+							override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+								val u = req?.url ?: return false
+								return handleExternalScheme(u)
+							}
+
+							override fun onPageFinished(v: WebView?, url: String?) {
+								super.onPageFinished(v, url)
+								CookieManager.getInstance().flush()
+							}
+						}
+					}
+
+					val dialog = AlertDialog.Builder(this@ChessWebViewActivity)
+						.setView(child)
+						.setNegativeButton("Close") { d, _ ->
+							d.dismiss()
+							popupWebView?.destroy()
+							popupWebView = null
+							popupDialog = null
+						}
+						.setOnDismissListener {
+							CookieManager.getInstance().flush()
+							popupWebView?.destroy()
+							popupWebView = null
+							popupDialog = null
+						}
+						.create()
+					popupWebView = child
+					popupDialog = dialog
+					dialog.show()
+					// AlertDialog sets FLAG_NOT_FOCUSABLE / FLAG_ALT_FOCUSABLE_IM when there is no EditText;
+					// clearing them lets users type emails/passwords inside OAuth login popups.
+					dialog.window?.clearFlags(
+						android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+							android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM,
+					)
+					child.requestFocus()
+
+					transport.webView = child
+					resultMsg.sendToTarget()
+					return true
+				}
+
+				override fun onCloseWindow(window: WebView?) {
+					CookieManager.getInstance().flush()
+					popupDialog?.dismiss()
+					popupDialog = null
+					popupWebView?.destroy()
+					popupWebView = null
+				}
+			}
 			webViewClient = object : WebViewClient() {
 				override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
 					val url = request?.url ?: return null
@@ -199,13 +330,25 @@ class ChessWebViewActivity : AppCompatActivity() {
 						if (fileName.contains("..") || fileName.contains('/') || fileName.contains('\\')) {
 							return null
 						}
+						val isWasm = fileName.endsWith(".wasm")
 						val mime = when {
-							fileName.endsWith(".wasm") -> "application/wasm"
+							isWasm -> "application/wasm"
 							fileName.endsWith(".js") -> "application/javascript"
 							else -> "application/octet-stream"
 						}
+						val headers = mapOf(
+							"Access-Control-Allow-Origin" to "*",
+							"Cache-Control" to "public, max-age=86400",
+						)
 						return try {
-							WebResourceResponse(mime, "UTF-8", assets.open("engine/$fileName"))
+							WebResourceResponse(
+								mime,
+								if (isWasm) null else "UTF-8",
+								200,
+								"OK",
+								headers,
+								assets.open("engine/$fileName"),
+							)
 						} catch (_: Exception) {
 							null
 						}
@@ -215,15 +358,13 @@ class ChessWebViewActivity : AppCompatActivity() {
 
 				override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
 					val uri = request?.url ?: return false
-					val scheme = uri.scheme?.lowercase() ?: return true
-					// Keep http/https chess sites (including Lichess) right inside WebView;
-					// explicit "Open in Lichess" button uses window.open -> openExternal().
-					return scheme != "http" && scheme != "https"
+					return handleExternalScheme(uri)
 				}
 
 				override fun onPageFinished(view: WebView?, url: String?) {
 					super.onPageFinished(view, url)
-					if (url?.startsWith("http://") == true || url?.startsWith("https://") == true) {
+					CookieManager.getInstance().flush()
+					if ((url?.startsWith("http://") == true || url?.startsWith("https://") == true) && !isAuthOrCaptchaHost(url)) {
 						injectExtension()
 					}
 				}
@@ -517,6 +658,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 				engineMode = mode,
 				multiLines = multiPv.coerceIn(1, 5),
 				maxDepth = maxDepth,
+				clientTag = searchId,
 			)
 		}
 
@@ -542,6 +684,18 @@ class ChessWebViewActivity : AppCompatActivity() {
 		}
 	}
 
+	override fun onResume() {
+		super.onResume()
+		webView.onResume()
+		webView.resumeTimers()
+		nativeEngine?.onResume()
+	}
+
+	override fun onPause() {
+		super.onPause()
+		CookieManager.getInstance().flush()
+	}
+
 	@Deprecated("Deprecated in Java")
 	override fun onBackPressed() {
 		if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
@@ -549,6 +703,8 @@ class ChessWebViewActivity : AppCompatActivity() {
 
 	override fun onDestroy() {
 		super.onDestroy()
+		popupDialog?.dismiss()
+		popupWebView?.destroy()
 		scope.cancel()
 		nativeEngine?.destroy()
 		webView.destroy()

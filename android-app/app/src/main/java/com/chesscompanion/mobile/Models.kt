@@ -17,6 +17,11 @@ enum class SideColor(val label: String) {
 	BLACK("Black"),
 }
 
+enum class TurnFilter(val label: String) {
+	BOTH("Both"),
+	MINE("Mine"),
+}
+
 data class EvalLine(
 	val multiPv: Int,
 	val moves: List<String>,
@@ -32,12 +37,14 @@ data class EvalResult(
 	val bestMove: String,
 	val source: String,
 	val lines: List<EvalLine>,
+	val tag: Int = 0,
 )
 
 data class OverlaySettings(
 	var gameMode: GameMode = GameMode.STANDARD,
 	var engineMode: EngineMode = EngineMode.SINGLE,
 	var sideColor: SideColor = SideColor.WHITE,
+	var turnFilter: TurnFilter = TurnFilter.BOTH,
 	var multiLines: Int = 3,
 	var maxDepth: Int = -1, // -1 means infinite
 	var arrowsHidden: Boolean = false,

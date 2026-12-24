@@ -31,9 +31,11 @@ class ScreenBoardScanner(
 	private val onBoundsChanged: (RectF) -> Unit = {},
 	private val onBoardLost: () -> Unit = {},
 	private val onOrientationDetected: (SideColor) -> Unit = {},
+	private val onProjectionStopped: () -> Unit = {},
 ) {
 	private var virtualDisplay: VirtualDisplay? = null
 	private var imageReader: ImageReader? = null
+	private var currentProjection: MediaProjection? = null
 	private var projectionAttached: Boolean = false
 	private val mainHandler = Handler(Looper.getMainLooper())
 	private var workerThread: HandlerThread? = null
@@ -68,6 +70,7 @@ class ScreenBoardScanner(
 	private var boardVisible: Boolean = false
 	private var missingFrames: Int = 0
 	private var lastAutoSide: SideColor? = null
+	@Volatile private var manualOrientationLocked: Boolean = false
 	@Volatile private var drawnArrows: List<ArrowSegment> = emptyList()
 	private val occBuffer = BooleanArray(64)
 	private val whiteBuffer = BooleanArray(64)
@@ -108,7 +111,12 @@ class ScreenBoardScanner(
 		pendingStableCount = 0
 	}
 
-	fun resetAutoOrientation() {
+	fun setManualOrientationLock(locked: Boolean) {
+		manualOrientationLocked = locked
+	}
+
+	fun resetAutoOrientation(unlock: Boolean = true) {
+		if (unlock) manualOrientationLocked = false
 		lastAutoSide = null
 	}
 
@@ -134,12 +142,22 @@ class ScreenBoardScanner(
 	fun attachAndStart(projection: MediaProjection) {
 		ensureWorker()
 		if (released) return
-		if (!projectionAttached) {
+		if (currentProjection !== projection) {
+			currentProjection = projection
+			val oldVd = virtualDisplay
+			virtualDisplay = null
+			val oldIr = imageReader
+			imageReader = null
+			try { oldVd?.release() } catch (_: Exception) {}
+			try { oldIr?.close() } catch (_: Exception) {}
 			projectionAttached = true
 			projection.registerCallback(
 				object : MediaProjection.Callback() {
 					override fun onStop() {
-						release()
+						if (currentProjection === projection) {
+							release()
+							mainHandler.post { onProjectionStopped() }
+						}
 					}
 				},
 				mainHandler,
@@ -212,6 +230,7 @@ class ScreenBoardScanner(
 		activeBoundsCache = null
 		boardVisible = false
 		missingFrames = 0
+		currentProjection = null
 		projectionAttached = false
 	}
 
@@ -383,48 +402,49 @@ class ScreenBoardScanner(
 				outIgnore = ignoreBuffer,
 			)
 
-			// Auto-detect White vs Black at the bottom in opening/start positions by checking
-			// piece colors in visual top rows (0..1) vs visual bottom rows (6..7).
-			var topOcc = 0
-			var topWhite = 0
-			var botOcc = 0
-			var botWhite = 0
-			val curWhiteBottom = sideColor == SideColor.WHITE
-			for (idx in 0 until 16) {
-				val visTopIdx = if (curWhiteBottom) idx else 63 - idx
-				if (!ignoreBuffer[visTopIdx] && occBuffer[visTopIdx]) {
-					topOcc++
-					if (whiteBuffer[visTopIdx]) topWhite++
+			// Auto-detect White vs Black at the bottom in opening/start positions unless user locked a side manually.
+			if (!manualOrientationLocked) {
+				var topOcc = 0
+				var topWhite = 0
+				var botOcc = 0
+				var botWhite = 0
+				val curWhiteBottom = sideColor == SideColor.WHITE
+				for (idx in 0 until 16) {
+					val visTopIdx = if (curWhiteBottom) idx else 63 - idx
+					if (!ignoreBuffer[visTopIdx] && occBuffer[visTopIdx]) {
+						topOcc++
+						if (whiteBuffer[visTopIdx]) topWhite++
+					}
+					val visBotIdx = if (curWhiteBottom) 63 - idx else idx
+					if (!ignoreBuffer[visBotIdx] && occBuffer[visBotIdx]) {
+						botOcc++
+						if (whiteBuffer[visBotIdx]) botWhite++
+					}
 				}
-				val visBotIdx = if (curWhiteBottom) 63 - idx else idx
-				if (!ignoreBuffer[visBotIdx] && occBuffer[visBotIdx]) {
-					botOcc++
-					if (whiteBuffer[visBotIdx]) botWhite++
-				}
-			}
-			if (topOcc >= 12 && botOcc >= 12) {
-				val topWhiteFrac = topWhite.toDouble() / topOcc
-				val botWhiteFrac = botWhite.toDouble() / botOcc
-				val detectedSide = when {
-					botWhiteFrac >= 0.72 && topWhiteFrac <= 0.28 -> SideColor.WHITE
-					botWhiteFrac <= 0.28 && topWhiteFrac >= 0.72 -> SideColor.BLACK
-					else -> null
-				}
-				if (detectedSide != null && detectedSide != lastAutoSide) {
-					lastAutoSide = detectedSide
-					if (detectedSide != sideColor) {
-						sideColor = detectedSide
-						// Rotate sampled 64-square buffers 180 degrees to match corrected orientation immediately.
-						for (k in 0 until 32) {
-							val opp = 63 - k
-							val tOcc = occBuffer[k]; occBuffer[k] = occBuffer[opp]; occBuffer[opp] = tOcc
-							val tW = whiteBuffer[k]; whiteBuffer[k] = whiteBuffer[opp]; whiteBuffer[opp] = tW
-							val tIgn = ignoreBuffer[k]; ignoreBuffer[k] = ignoreBuffer[opp]; ignoreBuffer[opp] = tIgn
+				if (topOcc >= 12 && botOcc >= 12) {
+					val topWhiteFrac = topWhite.toDouble() / topOcc
+					val botWhiteFrac = botWhite.toDouble() / botOcc
+					val detectedSide = when {
+						botWhiteFrac >= 0.68 && topWhiteFrac <= 0.32 -> SideColor.WHITE
+						botWhiteFrac <= 0.32 && topWhiteFrac >= 0.68 -> SideColor.BLACK
+						else -> null
+					}
+					if (detectedSide != null && detectedSide != lastAutoSide) {
+						lastAutoSide = detectedSide
+						if (detectedSide != sideColor) {
+							sideColor = detectedSide
+							// Rotate sampled 64-square buffers 180 degrees to match corrected orientation immediately.
+							for (k in 0 until 32) {
+								val opp = 63 - k
+								val tOcc = occBuffer[k]; occBuffer[k] = occBuffer[opp]; occBuffer[opp] = tOcc
+								val tW = whiteBuffer[k]; whiteBuffer[k] = whiteBuffer[opp]; whiteBuffer[opp] = tW
+								val tIgn = ignoreBuffer[k]; ignoreBuffer[k] = ignoreBuffer[opp]; ignoreBuffer[opp] = tIgn
+							}
+							lastSentSignature = ""
+							pendingSignature = ""
+							pendingStableCount = 0
+							mainHandler.post { onOrientationDetected(detectedSide) }
 						}
-						lastSentSignature = ""
-						pendingSignature = ""
-						pendingStableCount = 0
-						mainHandler.post { onOrientationDetected(detectedSide) }
 					}
 				}
 			}
@@ -464,15 +484,17 @@ class ScreenBoardScanner(
 		}
 	}
 
-	private fun isEmeraldOverlayPixel(r: Int, g: Int, b: Int): Boolean =
-		r <= 55 && g in 155..215 && b in 100..158
+	private fun isOverlayAccentPixel(r: Int, g: Int, b: Int): Boolean {
+		val isEmerald = r <= 55 && g in 155..215 && b in 100..158
+		val isSkyBlue = r <= 52 && g in 140..190 && b in 202..255
+		return isEmerald || isSkyBlue
+	}
 
 	private fun isOverlayPixel(r: Int, g: Int, b: Int): Boolean {
-		// Tight match for our emerald arrow/box (#10b981) or red source box (#ef4444)
+		// Tight match for our emerald/sky-blue arrows (#10b981 / #0ea5e9) or red source box (#ef4444)
 		// without falsely matching pure red (#ff0000) Lichess check halos or board theme greens.
-		val isEmerald = isEmeraldOverlayPixel(r, g, b)
 		val isRedBox = r >= 210 && g in 40..95 && b in 40..95
-		return isEmerald || isRedBox
+		return isOverlayAccentPixel(r, g, b) || isRedBox
 	}
 
 	private fun medianInt(values: IntArray, count: Int): Int {
@@ -659,7 +681,7 @@ class ScreenBoardScanner(
 						val r = buf.get(off).toInt() and 0xFF
 						val g = buf.get(off + 1).toInt() and 0xFF
 						val b = buf.get(off + 2).toInt() and 0xFF
-						if (isEmeraldOverlayPixel(r, g, b)) {
+						if (isOverlayAccentPixel(r, g, b)) {
 							gridValid[idx] = false
 							continue
 						}
@@ -721,14 +743,15 @@ class ScreenBoardScanner(
 				val whiteRatio = whiteCoreCount * invValid
 				val edgeRatio = if (edgePairs > 0) edgeHits.toDouble() / edgePairs else 0.0
 
-				val occupied = edgeRatio >= 0.15 && (darkRatio >= 0.12 || whiteRatio >= 0.10 || pieceRatio >= 0.25)
+				val occupied = (edgeRatio >= 0.15 || (edgeRatio >= 0.11 && pieceRatio >= 0.34)) &&
+					(darkRatio >= 0.12 || whiteRatio >= 0.10 || pieceRatio >= 0.25)
 				val pMedian = if (occupied) medianDouble(pieceLumas, pieceCount) else 0.0
 				val centerBrightRatio = if (centerValid > 0) centerBright.toDouble() / centerValid else 0.0
 				val centerDarkRatio = if (centerValid > 0) centerDark.toDouble() / centerValid else 0.0
 				val isWhitePiece = occupied && (
-					whiteRatio >= 0.10 ||
-						pMedian >= 122.0 ||
-						(centerBrightRatio >= 0.36 && centerDarkRatio <= 0.45 && darkAbsRatio <= 0.35)
+					whiteRatio >= 0.08 ||
+						pMedian >= 114.0 ||
+						(centerBrightRatio >= 0.32 && centerDarkRatio <= 0.45 && darkAbsRatio <= 0.38)
 					)
 
 				outOcc[fenIdx] = occupied
@@ -879,10 +902,10 @@ class ScreenBoardScanner(
 			floatArrayOf(
 				1.00f, 0.975f, 0.95f, 0.925f, 0.90f, 0.875f, 0.85f,
 				0.825f, 0.80f, 0.775f, 0.75f, 0.725f, 0.70f, 0.675f,
-				0.65f, 0.625f, 0.60f, 0.56f, 0.52f,
+				0.65f, 0.625f, 0.60f, 0.56f, 0.52f, 0.48f, 0.44f,
 			)
 		} else {
-			floatArrayOf(0.96f, 0.92f, 0.88f, 0.84f, 0.80f, 0.76f, 0.72f, 0.68f, 0.64f, 0.60f, 0.55f, 0.50f)
+			floatArrayOf(0.96f, 0.92f, 0.88f, 0.84f, 0.80f, 0.76f, 0.72f, 0.68f, 0.64f, 0.60f, 0.55f, 0.50f, 0.46f)
 		}
 
 		var bestLeft = 0f

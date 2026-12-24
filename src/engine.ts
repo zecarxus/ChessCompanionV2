@@ -1,6 +1,6 @@
-import type { Chess } from "chess.js"
+import { Chess } from "chess.js"
 import { clearArrows, isArrowsAttached, loadArrows } from "./arrows.js"
-import { getActiveBoardElement, getBoardKey, getChess, isBoardDragging } from "./content.js"
+import { getActiveBoardElement, getBoardKey, getChess, getPieceMapSnapshot, isBoardDragging } from "./content.js"
 import { cloudEval } from "./lichess.js"
 import type { Config } from "./types.js"
 import { colorLog } from "./util.js"
@@ -31,6 +31,11 @@ const getSelectedTurn = (): "w" | "b" => {
 	return colorEl?.innerText === "Black" ? "b" : "w"
 }
 
+const getTurnMode = (): "Both" | "Mine" => {
+	const modeEl = document.getElementById("cc-current-turnmode") as HTMLSpanElement | null
+	return modeEl?.innerText === "Mine" ? "Mine" : "Both"
+}
+
 export let engine: Worker | null = null
 let enginePathLoaded: string | null = null
 let workerReady = false
@@ -49,7 +54,6 @@ let lastEmitDepth = 0
 let searchStartMs = 0
 let emitTimer: ReturnType<typeof setTimeout> | null = null
 let workerStallTimer: ReturnType<typeof setTimeout> | null = null
-let preferNativeEngine = false
 
 interface NativeEngineBridge {
 	startNativeAnalysis?: (searchId: number, fen: string, turn: string, engineMode: string, multiPv: number, maxDepth: number) => void
@@ -57,6 +61,8 @@ interface NativeEngineBridge {
 }
 const getNativeBridge = (): NativeEngineBridge | undefined =>
 	(window as unknown as { ChessCompanionNative?: NativeEngineBridge }).ChessCompanionNative
+
+let preferNativeEngine = !!getNativeBridge()?.startNativeAnalysis
 
 let maxDepth: number | null = null
 export const setMaxDepth = (depth: number) => {
@@ -84,6 +90,7 @@ interface Info {
 	lines: [Line, Line, Line, Line, Line]
 	cloud: boolean
 	waitingForOpponent: boolean
+	isOpponentTurn: boolean
 }
 
 const makeDefaultLines = (): [Line, Line, Line, Line, Line] => [
@@ -101,14 +108,41 @@ export const info: Info = {
 	lines: makeDefaultLines(),
 	cloud: false,
 	waitingForOpponent: false,
+	isOpponentTurn: false,
 }
 
 let lastBoardKey = ""
 let lastAnalyzedState = ""
+let prevPlacementMap: Record<string, string> | null = null
 let checker: ReturnType<typeof setInterval> | null = null
 let moveObserver: MutationObserver | null = null
 let checkDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let analysisActive = false
+
+const inferTurnByPieceDelta = (prevMap: Record<string, string>, nextMap: Record<string, string>): "w" | "b" | null => {
+	let whiteChanged = 0
+	let blackChanged = 0
+	const allSqs = new Set([...Object.keys(prevMap), ...Object.keys(nextMap)])
+	for (const sq of allSqs) {
+		const a = prevMap[sq]
+		const b = nextMap[sq]
+		if (a === b) continue
+		if (a && !b) {
+			if (a[0] === "w") whiteChanged++
+			else blackChanged++
+		} else if (!a && b) {
+			if (b[0] === "w") whiteChanged++
+			else blackChanged++
+		} else if (a && b && a[0] !== b[0]) {
+			// Capture: the capturing side's piece ends on this square (moved onto enemy square)
+			if (b[0] === "w") whiteChanged++
+			else blackChanged++
+		}
+	}
+	if (whiteChanged > 0 && blackChanged === 0) return "b"
+	if (blackChanged > 0 && whiteChanged === 0) return "w"
+	return null
+}
 
 const calcEval = (obj: { cp?: number; mate?: number }) => (obj.mate ? `M${obj.mate}` : `${(obj.cp ?? 0) / 100}`)
 
@@ -271,6 +305,7 @@ const runNativeEval = (searchId: number, fen: string, turn: "w" | "b", multiPv: 
 const winNativeCb = window as unknown as {
 	__ccOnNativeEval?: (payload: {
 		searchId: number
+		fen?: string
 		depth: number
 		evaluation: string
 		lines: { moves: string[]; evaluation: string }[]
@@ -279,6 +314,8 @@ const winNativeCb = window as unknown as {
 winNativeCb.__ccOnNativeEval = (payload) => {
 	if (!analysisActive || info.waitingForOpponent) return
 	if (!payload || payload.searchId !== currentSearchId) return
+	if (payload.fen && info.game && payload.fen !== info.game.fen()) return
+	clearWorkerStallTimer()
 	if (payload.depth > info.depth) info.depth = payload.depth
 	info.cloud = false
 	info.evaluation = payload.evaluation || info.evaluation
@@ -349,9 +386,11 @@ const createWorker = (workerPath: string | null) => {
 }
 
 export const updateEngine = () => {
-	preferNativeEngine = false
+	preferNativeEngine = !!getNativeBridge()?.startNativeAnalysis
 	lastAnalyzedState = ""
-	createWorker(desiredPath())
+	if (!preferNativeEngine) {
+		createWorker(desiredPath())
+	}
 	if (analysisActive) recheckTurnNow()
 }
 
@@ -372,7 +411,25 @@ const ensureWatchers = (callback: () => unknown) => {
 		const curKey = getBoardKey()
 		if (curKey && curKey !== lastBoardKey) {
 			try {
-				const nextChess = getChess()
+				let nextChess = getChess()
+				const nextMap = getPieceMapSnapshot()
+				if (prevPlacementMap && Object.keys(nextMap).length > 0) {
+					const deltaTurn = inferTurnByPieceDelta(prevPlacementMap, nextMap)
+					if (deltaTurn && nextChess.turn() !== deltaTurn) {
+						const parts = nextChess.fen().split(" ")
+						if (parts.length >= 2) {
+							parts[1] = deltaTurn
+							try {
+								const fixed = new Chess()
+								fixed.load(parts.join(" "))
+								nextChess = fixed
+							} catch {
+								// Keep original if opposite turn is illegal (e.g. opponent in check)
+							}
+						}
+					}
+				}
+				if (Object.keys(nextMap).length > 0) prevPlacementMap = nextMap
 				// Commit lastBoardKey ONLY after getChess() succeeds so transient animations never freeze the loop!
 				lastBoardKey = curKey
 				startEval(nextChess, callback)
@@ -397,8 +454,8 @@ const ensureWatchers = (callback: () => unknown) => {
 		moveObserver = new MutationObserver((mutations) => {
 			let relevant = false
 			for (const m of mutations) {
-				const t = m.target as HTMLElement | null
-				if (t && (t.closest?.("#cc-parent") || t.tagName === "svg" || t.tagName === "line" || t.tagName === "rect")) {
+				const t = m.target
+				if (t instanceof Element && (t.closest("#cc-parent") || t.tagName === "svg" || t.tagName === "line" || t.tagName === "rect")) {
 					continue
 				}
 				relevant = true
@@ -445,9 +502,12 @@ export const startEval = async (chess: Chess, callback: () => unknown, forceRest
 
 	const fen = chess.fen()
 	const myTurn = getSelectedTurn()
-	const stateKey = `${fen}|${myTurn}`
+	const turnMode = getTurnMode()
+	const isOppTurn = chess.turn() !== myTurn
+	const stateKey = `${fen}|${myTurn}|${turnMode}`
 	if (!forceRestart && wasActive && stateKey === lastAnalyzedState && (info.waitingForOpponent || info.depth > 0 || activeSearchId !== 0 || pendingSearch !== null)) {
 		info.game = chess
+		info.isOpponentTurn = isOppTurn
 		lastBoardKey = getBoardKey()
 		ensureWatchers(callback)
 		scheduleEmit(true)
@@ -467,14 +527,16 @@ export const startEval = async (chess: Chess, callback: () => unknown, forceRest
 	info.cloud = false
 	info.depth = 0
 	info.lines = makeDefaultLines()
+	info.isOpponentTurn = isOppTurn
 	lastBoardKey = getBoardKey()
+	if (!prevPlacementMap) prevPlacementMap = getPieceMapSnapshot()
 	ensureWatchers(callback)
 
 	// Immediately clear old boxes/arrows the moment a move happens.
 	clearArrows()
 
-	// If it's the opponent's turn, stay hidden until it returns to our turn!
-	if (chess.turn() !== myTurn) {
+	// Only pause during opponent's turn if user explicitly switched from Both -> Mine.
+	if (turnMode === "Mine" && isOppTurn) {
 		info.waitingForOpponent = true
 		activeSearchId = 0
 		pendingSearch = null
@@ -491,11 +553,17 @@ export const startEval = async (chess: Chess, callback: () => unknown, forceRest
 
 	info.waitingForOpponent = false
 
-	// Reuse persistent worker (or isolated Android native Stockfish on strict-CSP sites) for instant analysis.
+	// Prefer Android's isolated 1x1 Stockfish WebView when present (immune to site CSP & never throttled),
+	// falling back to local Web Worker on desktop/extension, with a stall recovery watchdog on every move.
 	const wanted = desiredPath()
 	clearWorkerStallTimer()
 	if (preferNativeEngine || !wanted) {
 		runNativeEval(searchId, fen, chess.turn(), targetLines, targetDepth)
+		workerStallTimer = setTimeout(() => {
+			if (info.depth === 0 && analysisActive && searchId === currentSearchId && !info.waitingForOpponent) {
+				runNativeEval(searchId, fen, chess.turn(), targetLines, targetDepth)
+			}
+		}, 1400)
 	} else {
 		pendingSearch = { searchId, fen, turn: chess.turn(), multiPv: targetLines, maxDepth: targetDepth }
 		if (!engine || enginePathLoaded !== wanted) {
@@ -506,10 +574,10 @@ export const startEval = async (chess: Chess, callback: () => unknown, forceRest
 			engine.postMessage("isready")
 		}
 		workerStallTimer = setTimeout(() => {
-			if (info.depth === 0 && activeCallback && searchId === currentSearchId && !info.waitingForOpponent) {
+			if (info.depth === 0 && analysisActive && searchId === currentSearchId && !info.waitingForOpponent) {
 				recoverStalledWorker(searchId, fen, chess.turn(), targetLines, targetDepth)
 			}
-		}, 1600)
+		}, 1200)
 	}
 
 	// Race Lichess cloud eval in parallel — never block local Stockfish!
@@ -552,10 +620,12 @@ export const recheckTurnNow = () => {
 export const stopEval = (callback: () => unknown) => {
 	analysisActive = false
 	lastAnalyzedState = ""
+	prevPlacementMap = null
 	currentSearchId++
 	activeSearchId = 0
 	pendingSearch = null
 	info.waitingForOpponent = false
+	info.isOpponentTurn = false
 	info.lines = makeDefaultLines()
 	if (emitTimer) {
 		clearTimeout(emitTimer)

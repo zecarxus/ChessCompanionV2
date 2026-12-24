@@ -57,11 +57,25 @@ const pickLargestVisible = (candidates: Element[]): HTMLElement | null => {
 	return best
 }
 
+const dedupeByPly = (nodes: Element[]): Element[] => {
+	const seen = new Set<string>()
+	const out: Element[] = []
+	for (const n of nodes) {
+		const ply = n.getAttribute("data-ply")
+		if (ply) {
+			if (seen.has(ply)) continue
+			seen.add(ply)
+		}
+		out.push(n)
+	}
+	return out
+}
+
 const queryMoveNodes = (): Element[] => {
 	const roots = getAllRoots()
 	for (const root of roots) {
 		const desktop = root.querySelectorAll("div[data-ply]:not(.time-white):not(.time-black)")
-		if (desktop.length > 0) return Array.from(desktop)
+		if (desktop.length > 0) return dedupeByPly(Array.from(desktop))
 	}
 	const fallbackSelectors = [
 		".move-list [data-ply]:not(.time-white):not(.time-black)",
@@ -72,7 +86,7 @@ const queryMoveNodes = (): Element[] => {
 	].join(", ")
 	for (const root of roots) {
 		const nodes = root.querySelectorAll(fallbackSelectors)
-		if (nodes.length > 0) return Array.from(nodes)
+		if (nodes.length > 0) return dedupeByPly(Array.from(nodes))
 	}
 	return []
 }
@@ -265,14 +279,56 @@ const getCgSquareFromEl = (el: Element, board: Element): string | null => {
 		visRow = Math.max(0, Math.min(7, Math.floor(cy / cellH)))
 	}
 
-	const flipped = !!(
-		board.closest(".orientation-black") ||
-		board.classList.contains("orientation-black") ||
-		board.getAttribute("data-orientation") === "black"
-	)
+	const flipped = isCgFlipped(board)
 	const file = flipped ? 8 - visCol : visCol + 1
 	const rank = flipped ? visRow + 1 : 8 - visRow
 	return `${file}${rank}`
+}
+
+const isCgFlipped = (board: Element): boolean => {
+	if (
+		board.closest(".orientation-black") ||
+		board.classList.contains("orientation-black") ||
+		board.getAttribute("data-orientation") === "black" ||
+		board.classList.contains("flipped") ||
+		board.closest(".flipped")
+	) {
+		return true
+	}
+	if (
+		board.closest(".orientation-white") ||
+		board.classList.contains("orientation-white") ||
+		board.getAttribute("data-orientation") === "white"
+	) {
+		return false
+	}
+	// Physical screen Y fallback: compare white vs black piece Y coordinates
+	const pieces = board.querySelectorAll("piece")
+	let wSum = 0
+	let wCount = 0
+	let bSum = 0
+	let bCount = 0
+	for (const p of Array.from(pieces)) {
+		if (p.classList.contains("ghost") || p.classList.contains("fading")) continue
+		const top = p.getBoundingClientRect().top
+		if (top <= 0) continue
+		if (p.classList.contains("white")) {
+			wSum += top
+			wCount++
+		} else if (p.classList.contains("black")) {
+			bSum += top
+			bCount++
+		}
+	}
+	if (wCount >= 4 && bCount >= 4) {
+		const bAvg = bSum / bCount
+		const wAvg = wSum / wCount
+		const boardH = board.getBoundingClientRect().height || 300
+		if (Math.abs(bAvg - wAvg) > boardH * 0.12) {
+			return bAvg > wAvg
+		}
+	}
+	return false
 }
 
 const findSquareNodesBoard = (): { board: HTMLElement; squares: { el: Element; sq: string }[] } | null => {
@@ -410,16 +466,58 @@ export const detectBottomPerspective = (): "White" | "Black" | null => {
 	if (!info) return null
 
 	if (info.kind === "chesscom") {
-		return info.board.classList.contains("flipped") ? "Black" : "White"
+		if (info.board.classList.contains("flipped") || !!info.board.closest(".flipped")) {
+			return "Black"
+		}
+		// Physical piece-Y check for Chess.com layouts where .flipped sits on another node
+		let r1Sum = 0
+		let r1Count = 0
+		let r8Sum = 0
+		let r8Count = 0
+		let wSum = 0
+		let wCount = 0
+		let bSum = 0
+		let bCount = 0
+		const pieces = info.board.querySelectorAll(".piece")
+		for (const p of Array.from(pieces)) {
+			const top = p.getBoundingClientRect().top
+			if (top <= 0) continue
+			for (const cls of Array.from(p.classList)) {
+				if (cls.startsWith("square-") && cls.length === 9) {
+					const rk = cls[8]
+					if (rk === "1") {
+						r1Sum += top
+						r1Count++
+					} else if (rk === "8") {
+						r8Sum += top
+						r8Count++
+					}
+				} else if (cls.length === 2 && (cls[0] === "w" || cls[0] === "b")) {
+					if (cls[0] === "w") {
+						wSum += top
+						wCount++
+					} else {
+						bSum += top
+						bCount++
+					}
+				}
+			}
+		}
+		if (r1Count > 0 && r8Count > 0) {
+			const avg1 = r1Sum / r1Count
+			const avg8 = r8Sum / r8Count
+			if (Math.abs(avg1 - avg8) > 15) return avg1 < avg8 ? "Black" : "White"
+		}
+		if (wCount >= 4 && bCount >= 4) {
+			const bAvg = bSum / bCount
+			const wAvg = wSum / wCount
+			if (Math.abs(bAvg - wAvg) > 20) return bAvg > wAvg ? "Black" : "White"
+		}
+		return "White"
 	}
 
 	if (info.kind === "chessground") {
-		const isBlack = !!(
-			info.board.closest(".orientation-black") ||
-			info.board.classList.contains("orientation-black") ||
-			info.board.getAttribute("data-orientation") === "black"
-		)
-		return isBlack ? "Black" : "White"
+		return isCgFlipped(info.board) ? "Black" : "White"
 	}
 
 	// Universal [data-square] fallback: compare screen Y of rank-1 squares vs rank-8 squares
@@ -522,8 +620,11 @@ const getPieceMap = (): Record<string, string> => {
 	return getChessComPieceMap(document)
 }
 
+export const getPieceMapSnapshot = (): Record<string, string> => getPieceMap()
+
 const inferTurnFromHighlights = (pieceMap: Record<string, string>): "w" | "b" | null => {
 	const info = findActiveBoardInfo()
+	const seenColors = new Set<"w" | "b">()
 
 	if (!info || info.kind === "chesscom") {
 		const scope = info?.board ?? document
@@ -533,10 +634,12 @@ const inferTurnFromHighlights = (pieceMap: Record<string, string>): "w" | "b" | 
 				if (cls.startsWith("square-") && cls.length === 9) {
 					const sq = cls.slice(7)
 					const pc = pieceMap[sq]
-					if (pc && pc[0] === "w") return "b"
-					if (pc && pc[0] === "b") return "w"
+					if (pc && (pc[0] === "w" || pc[0] === "b")) seenColors.add(pc[0])
 				}
 			}
+		}
+		if (seenColors.size === 1) {
+			return seenColors.has("w") ? "b" : "w"
 		}
 		return null
 	}
@@ -546,8 +649,10 @@ const inferTurnFromHighlights = (pieceMap: Record<string, string>): "w" | "b" | 
 		for (const el of Array.from(lastMoves)) {
 			const sq = getCgSquareFromEl(el, info.board)
 			const pc = sq ? pieceMap[sq] : null
-			if (pc && pc[0] === "w") return "b"
-			if (pc && pc[0] === "b") return "w"
+			if (pc && (pc[0] === "w" || pc[0] === "b")) seenColors.add(pc[0])
+		}
+		if (seenColors.size === 1) {
+			return seenColors.has("w") ? "b" : "w"
 		}
 		return null
 	}
@@ -563,9 +668,11 @@ const inferTurnFromHighlights = (pieceMap: Record<string, string>): "w" | "b" | 
 				!!el.querySelector(".last-move, .highlight")
 			if (isHl) {
 				const pc = pieceMap[sq]
-				if (pc && pc[0] === "w") return "b"
-				if (pc && pc[0] === "b") return "w"
+				if (pc && (pc[0] === "w" || pc[0] === "b")) seenColors.add(pc[0])
 			}
+		}
+		if (seenColors.size === 1) {
+			return seenColors.has("w") ? "b" : "w"
 		}
 	}
 
@@ -630,9 +737,13 @@ const getMoves = () => {
 	const moves: string[] = []
 	const moveDivs = queryMoveNodes()
 	for (const moveDiv of moveDivs) {
-		const piece = moveDiv.children[0]?.getAttribute("data-figurine") ?? ""
-		const mv = (moveDiv.textContent ?? "").replace(/\s+/g, "").trim()
-		if (!mv || /^\d+\.+$/.test(mv)) continue
+		const figEl = moveDiv.querySelector("[data-figurine]")
+		const piece = figEl?.getAttribute("data-figurine") ?? moveDiv.children[0]?.getAttribute("data-figurine") ?? ""
+		const mv = (moveDiv.textContent ?? "")
+			.replace(/\s+/g, "")
+			.replace(/[!?]+/g, "")
+			.trim()
+		if (!mv || /^\d+\.+$/.test(mv) || /^\d+:\d+/.test(mv)) continue
 		moves.push(mv.endsWith("=") ? mv + piece : piece + mv)
 	}
 	return moves.join(" ")

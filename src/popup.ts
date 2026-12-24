@@ -40,13 +40,24 @@ const html = `
 
 		<br />
 
-		Current color: <span id="cc-current-color">White</span>
+		Bottom side: <span id="cc-current-color">White</span>
 		<br />
 		<button class="cc-button" id="cc-white-button">
 			White
 		</button>
 		<button class="cc-button" id="cc-black-button">
 			Black
+		</button>
+
+		<br />
+
+		Arrows: <span id="cc-current-turnmode">Both</span>
+		<br />
+		<button class="cc-button" id="cc-turns-both-button">
+			Both sides
+		</button>
+		<button class="cc-button" id="cc-turns-mine-button">
+			My turn
 		</button>
 
 		<br />
@@ -392,6 +403,36 @@ export const loadPopup = () => {
 		saveGameMode()
 	})
 
+	/* -------------------------------- Turn mode ------------------------------- */
+	const currentTurnMode = document.getElementById("cc-current-turnmode") as HTMLSpanElement
+	const localTurnMode = localStorage.getItem("cc-popup-turnmode")
+	if (localTurnMode === "Mine" || localTurnMode === "Both") currentTurnMode.innerText = localTurnMode
+
+	const turnsBothButton = document.getElementById("cc-turns-both-button") as HTMLButtonElement
+	const turnsMineButton = document.getElementById("cc-turns-mine-button") as HTMLButtonElement
+
+	const syncTurnModeStyles = () => {
+		const isBoth = currentTurnMode.innerText !== "Mine"
+		styleChoiceBtn(turnsBothButton, isBoth)
+		styleChoiceBtn(turnsMineButton, !isBoth)
+	}
+	syncTurnModeStyles()
+
+	turnsBothButton.addEventListener("click", () => {
+		currentTurnMode.innerText = "Both"
+		localStorage.setItem("cc-popup-turnmode", "Both")
+		syncTurnModeStyles()
+		recheckTurnNow()
+		drawCurrentArrows()
+	})
+	turnsMineButton.addEventListener("click", () => {
+		currentTurnMode.innerText = "Mine"
+		localStorage.setItem("cc-popup-turnmode", "Mine")
+		syncTurnModeStyles()
+		recheckTurnNow()
+		drawCurrentArrows()
+	})
+
 	/* ---------------------------------- Color --------------------------------- */
 	const currentColor = document.getElementById("cc-current-color") as HTMLSpanElement
 	const localColor = localStorage.getItem("cc-popup-color")
@@ -441,7 +482,7 @@ export const loadPopup = () => {
 			const evaluation = parse(line.evaluation)
 			const isBest = picked.length === 0
 			if (isBest || evaluation === bestEval) {
-				picked.push({ from, to, opacity: 1, isBest })
+				picked.push({ from, to, opacity: 1, isBest, isOpponentTurn: info.isOpponentTurn })
 				continue
 			}
 
@@ -453,7 +494,7 @@ export const loadPopup = () => {
 				if (diff > 0.5) return 0.56
 				return 0.72
 			})()
-			picked.push({ from, to, opacity, isBest: false })
+			picked.push({ from, to, opacity, isBest: false, isOpponentTurn: info.isOpponentTurn })
 		}
 		picked.reverse()
 		renderArrows(picked)
@@ -477,12 +518,20 @@ export const loadPopup = () => {
 	const syncFromBoardPerspective = () => {
 		const detected = detectBottomPerspective()
 		if (!detected) return
-		if (detected !== lastDetectedPerspective) {
+		if (!manualColorOverride) {
 			lastDetectedPerspective = detected
-			manualColorOverride = false
-			applyColorSelection(detected, false)
-		} else if (!manualColorOverride && currentColor.innerText !== detected) {
-			applyColorSelection(detected, false)
+			if (currentColor.innerText !== detected) {
+				applyColorSelection(detected, false)
+			}
+		} else {
+			// Only release manual lock if an already-detected board genuinely flipped to a new orientation
+			if (lastDetectedPerspective !== null && detected !== lastDetectedPerspective) {
+				manualColorOverride = false
+				lastDetectedPerspective = detected
+				applyColorSelection(detected, false)
+			} else {
+				lastDetectedPerspective = detected
+			}
 		}
 	}
 
@@ -634,7 +683,8 @@ export const loadPopup = () => {
 					clearArrows()
 					return
 				}
-				currentBM.innerText = info?.lines[0]?.moves?.[0] ?? "N/A"
+				const bm = info?.lines[0]?.moves?.[0] ?? "N/A"
+				currentBM.innerText = info.isOpponentTurn ? `${bm} (Opp)` : bm
 				currentEval.innerText = info.evaluation
 				currentDepth.innerText = info.cloud ? `${info.depth} (cloud)` : `${info.depth}`
 				drawCurrentArrows()

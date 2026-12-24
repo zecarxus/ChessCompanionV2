@@ -113,7 +113,7 @@ class MainActivity : AppCompatActivity() {
 		container.addView(
 			modeCard(
 				heading = "5. System Screen Overlay (Any Native Chess App)",
-				body = "Draws floating click-through arrows over native chess apps using MediaProjection + SYSTEM_ALERT_WINDOW. Includes 8x8 board calibration, stability lock, and quick W<->B turn flip.",
+				body = "Draws floating click-through arrows over native chess apps. On Android 14+, choose 'Entire screen' (not 'Single app') when prompted so capture never stops when switching apps.",
 				buttonText = "Start Screen Overlay",
 				accent = false,
 			) {
@@ -297,6 +297,11 @@ class MainActivity : AppCompatActivity() {
 	}
 
 	private fun requestScreenCapture() {
+		Toast.makeText(
+			this,
+			"Tip: Choose 'Entire screen' (not 'Single app') so overlay stays active!",
+			Toast.LENGTH_LONG,
+		).show()
 		val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
 		projectionLauncher.launch(mgr.createScreenCaptureIntent())
 	}
