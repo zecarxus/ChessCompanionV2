@@ -1,7 +1,6 @@
 import React from "react"
 import type { User } from "firebase/auth"
 import {
-	ArrowRight,
 	Check,
 	Download,
 	KeyRound,
@@ -11,7 +10,6 @@ import {
 	Wallet,
 	Zap,
 } from "lucide-react"
-import { PWAInstallButton } from "./PWAInstallButton"
 import {
 	isLicenseCurrentlyValid,
 	type LicensePlan,
@@ -28,7 +26,6 @@ interface StoreLandingProps {
 	onSignOut: () => void
 	onOpenCheckout: (plan: LicensePlan) => void
 	onOpenRedeem: () => void
-	onOpenStudio: () => void
 	onOpenAdmin: () => void
 }
 
@@ -46,30 +43,30 @@ const FEATURES = [
 	{
 		icon: Smartphone,
 		title: "WebView + System Overlay",
-		body: "Dedicated Android WebView injection for Chess.com, Lichess, and ChessPoint plus floating screen arrows.",
+		body: "Dedicated Android WebView injection for Chess.com, Lichess, and ChessPoint plus floating screen arrows and username blur.",
 	},
 	{
 		icon: ShieldCheck,
 		title: "One-Time Single-ID Lock",
-		body: "Every license key binds permanently to one verified Google account and one device ID to stop sharing.",
+		body: "Every license key binds permanently to one verified Google account and one Android device ID to stop sharing.",
 	},
 ]
 
 const STEPS = [
 	{
 		num: "01",
-		title: "Pay via Crypto Wallet",
-		body: "Choose a plan and send USDT, USDC, ETH, SOL, or BTC straight to the WalletVerse / Brave Wallet address.",
+		title: "Download & Install the APK",
+		body: "Grab the Android APK directly from this page and install it on your phone.",
 	},
 	{
 		num: "02",
-		title: "Submit Transaction Hash",
-		body: "Paste your tx hash after sending. Your order appears immediately under your signed-in account.",
+		title: "Pay via Crypto Wallet",
+		body: "Choose Monthly or Yearly, send USDT, USDC, ETH, SOL, or BTC to the WalletVerse / Brave Wallet QR, and submit your tx hash.",
 	},
 	{
 		num: "03",
-		title: "Unlock With Your Key",
-		body: "Once verified, copy your unique CC-XXXX key, bind it once to your ID, and launch the full app.",
+		title: "Activate Inside the App",
+		body: "Once verified, paste your unique CC-XXXX key inside the ChessCompanion app to unlock overlays on your device.",
 	},
 ]
 
@@ -82,7 +79,6 @@ export const StoreLanding: React.FC<StoreLandingProps> = ({
 	onSignOut,
 	onOpenCheckout,
 	onOpenRedeem,
-	onOpenStudio,
 	onOpenAdmin,
 }) => {
 	const unlocked = isAdmin || isLicenseCurrentlyValid(profile)
@@ -123,24 +119,24 @@ export const StoreLanding: React.FC<StoreLandingProps> = ({
 								Admin
 							</button>
 						)}
-						{unlocked ? (
-							<button
-								type="button"
-								onClick={onOpenStudio}
+						<button
+							type="button"
+							onClick={onOpenRedeem}
+							className="inline-flex min-h-[38px] shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg bg-[#1a1d21] px-3 text-xs font-semibold text-gray-100 ring-1 ring-white/10 transition hover:bg-[#23272d]"
+						>
+							<KeyRound className="h-3.5 w-3.5 text-emerald-400" />
+							{unlocked ? "My Key" : "Redeem Key"}
+						</button>
+						{hasApkUrl && (
+							<a
+								href={settings.apkDownloadUrl}
+								target="_blank"
+								rel="noopener noreferrer"
 								className="inline-flex min-h-[38px] shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 text-xs font-semibold text-[#0b0d10] transition hover:bg-emerald-400"
 							>
-								Open Studio
-								<ArrowRight className="h-3.5 w-3.5" />
-							</button>
-						) : (
-							<button
-								type="button"
-								onClick={onOpenRedeem}
-								className="inline-flex min-h-[38px] shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg bg-[#1a1d21] px-3 text-xs font-semibold text-gray-100 ring-1 ring-white/10 transition hover:bg-[#23272d]"
-							>
-								<KeyRound className="h-3.5 w-3.5 text-emerald-400" />
-								Redeem Key
-							</button>
+								<Download className="h-3.5 w-3.5" />
+								Download
+							</a>
 						)}
 						{user ? (
 							<button
@@ -168,56 +164,60 @@ export const StoreLanding: React.FC<StoreLandingProps> = ({
 				<section className="py-16 sm:py-24">
 					<div className="max-w-3xl">
 						<p className="font-mono text-xs font-semibold uppercase tracking-[0.14em] text-emerald-400">
-							Android APK + Web Studio
+							Android APK Download
 						</p>
 						<h1 className="mt-4 text-4xl font-bold tracking-tight text-white sm:text-5xl lg:text-6xl">
-							Real-time chess overlay built for canvas and live boards.
+							Download ChessCompanion for Android.
 						</h1>
 						<p className="mt-5 max-w-2xl text-base leading-relaxed text-gray-400 sm:text-lg">
-							Get multi-PV Stockfish arrows, ChessPoint canvas vision, Chess.com and Lichess WebView
-							overlays, and one-time crypto-unlocked access tied securely to your ID.
+							Multi-PV Stockfish arrows, ChessPoint canvas vision, Chess.com and Lichess WebView
+							overlays, and one-tap username blur—unlocked with a single crypto license key tied to
+							your device.
 						</p>
 
 						<div className="mt-8 flex flex-wrap items-center gap-3">
+							{hasApkUrl ? (
+								<a
+									href={settings.apkDownloadUrl}
+									target="_blank"
+									rel="noopener noreferrer"
+									className="inline-flex min-h-[48px] shrink-0 whitespace-nowrap items-center justify-center gap-2 rounded-xl bg-emerald-500 px-6 text-sm font-semibold text-[#0b0d10] transition hover:bg-emerald-400 active:scale-[0.98]"
+								>
+									<Download className="h-4 w-4" />
+									Download Android APK
+								</a>
+							) : (
+								<a
+									href="#download"
+									className="inline-flex min-h-[48px] shrink-0 whitespace-nowrap items-center justify-center gap-2 rounded-xl bg-emerald-500 px-6 text-sm font-semibold text-[#0b0d10] transition hover:bg-emerald-400 active:scale-[0.98]"
+								>
+									<Download className="h-4 w-4" />
+									Download Android APK
+								</a>
+							)}
 							<button
 								type="button"
-								onClick={() => (unlocked ? onOpenStudio() : onOpenCheckout("yearly"))}
-								className="inline-flex min-h-[48px] shrink-0 whitespace-nowrap items-center justify-center gap-2 rounded-xl bg-emerald-500 px-6 text-sm font-semibold text-[#0b0d10] transition hover:bg-emerald-400 active:scale-[0.98]"
+								onClick={() => onOpenCheckout("yearly")}
+								className="inline-flex min-h-[48px] shrink-0 whitespace-nowrap items-center justify-center gap-2 rounded-xl bg-[#1a1d21] px-5 text-sm font-semibold text-gray-100 ring-1 ring-white/10 transition hover:bg-[#23272d]"
 							>
-								{unlocked ? (
-									<>
-										Launch Analysis Studio
-										<ArrowRight className="h-4 w-4" />
-									</>
-								) : (
-									<>
-										<Wallet className="h-4 w-4" />
-										Get Yearly · ${yearlyPrice} / ₹{yearlyInr}
-									</>
-								)}
+								<Wallet className="h-4 w-4 text-emerald-400" />
+								Buy Key · ${yearlyPrice} / ₹{yearlyInr}
 							</button>
 							<button
 								type="button"
 								onClick={onOpenRedeem}
-								className="inline-flex min-h-[48px] shrink-0 whitespace-nowrap items-center justify-center gap-2 rounded-xl bg-[#1a1d21] px-5 text-sm font-semibold text-gray-100 ring-1 ring-white/10 transition hover:bg-[#23272d]"
-							>
-								<KeyRound className="h-4 w-4 text-emerald-400" />
-								I have a key
-							</button>
-							<a
-								href="#download"
 								className="inline-flex min-h-[48px] shrink-0 whitespace-nowrap items-center justify-center gap-2 rounded-xl px-4 text-sm font-semibold text-gray-300 transition hover:text-white"
 							>
-								<Download className="h-4 w-4" />
-								Download APK
-							</a>
+								<KeyRound className="h-4 w-4" />
+								Activate Key
+							</button>
 						</div>
 
 						{user && (
 							<p className="mt-5 text-xs text-gray-400">
 								Signed in as <span className="font-mono text-gray-200">{user.email}</span>
-								{unlocked
-									? " · Full access active"
+								{unlocked && profile?.activeKeyId
+									? ` · Active key: ${profile.activeKeyId}`
 									: " · No active key bound yet"}
 							</p>
 						)}
@@ -303,8 +303,8 @@ export const StoreLanding: React.FC<StoreLandingProps> = ({
 								{[
 									"Chess.com, Lichess & ChessPoint overlays",
 									"ChessPoint native canvas vision tracker",
-									"Android APK + Web Studio access",
-									"1 unique key bound to 1 account + device ID",
+									"Floating screen overlay + username blur toggle",
+									"1 unique key bound to 1 account + Android device ID",
 								].map((item) => (
 									<li key={item} className="flex items-start gap-2.5">
 										<Check className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
@@ -348,7 +348,7 @@ export const StoreLanding: React.FC<StoreLandingProps> = ({
 									"Everything in Monthly Pass for 1 full year",
 									"All overlay, canvas vision & privacy blur updates",
 									"Priority support for device ID reset if you upgrade phones",
-									"1 unique yearly key bound to 1 account + device ID",
+									"1 unique yearly key bound to 1 account + Android device ID",
 								].map((item) => (
 									<li key={item} className="flex items-start gap-2.5">
 										<Check className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
@@ -386,12 +386,12 @@ export const StoreLanding: React.FC<StoreLandingProps> = ({
 					<div className="grid gap-6 rounded-2xl bg-[#1a1d21] p-7 ring-1 ring-white/8 md:grid-cols-[1.2fr_1fr] md:items-center">
 						<div>
 							<h2 className="text-2xl font-bold tracking-tight text-white">
-								Download ChessCompanion
+								Download ChessCompanion APK
 							</h2>
 							<p className="mt-2 text-sm leading-relaxed text-gray-400">
-								Install the Android APK for WebView overlays and floating screen arrows, or install the
-								web app directly on any phone or desktop. Activate inside the app with your one-time
-								key.
+								Install the Android APK to unlock WebView overlays for Chess.com, Lichess, and
+								ChessPoint plus system-wide floating screen arrows. Open the app and enter your
+								one-time license key to activate.
 							</p>
 							<div className="mt-6 flex flex-wrap gap-3">
 								{hasApkUrl ? (
@@ -399,7 +399,7 @@ export const StoreLanding: React.FC<StoreLandingProps> = ({
 										href={settings.apkDownloadUrl}
 										target="_blank"
 										rel="noopener noreferrer"
-										className="inline-flex min-h-[46px] shrink-0 whitespace-nowrap items-center gap-2 rounded-xl bg-emerald-500 px-5 text-sm font-semibold text-[#0b0d10] transition hover:bg-emerald-400"
+										className="inline-flex min-h-[48px] shrink-0 whitespace-nowrap items-center gap-2 rounded-xl bg-emerald-500 px-6 text-sm font-semibold text-[#0b0d10] transition hover:bg-emerald-400"
 									>
 										<Download className="h-4 w-4" />
 										Download Android APK
@@ -408,7 +408,7 @@ export const StoreLanding: React.FC<StoreLandingProps> = ({
 									<button
 										type="button"
 										disabled
-										className="inline-flex min-h-[46px] shrink-0 whitespace-nowrap items-center gap-2 rounded-xl bg-[#262a30] px-5 text-sm font-semibold text-gray-400"
+										className="inline-flex min-h-[48px] shrink-0 whitespace-nowrap items-center gap-2 rounded-xl bg-[#262a30] px-6 text-sm font-semibold text-gray-400"
 									>
 										<Download className="h-4 w-4" />
 										APK link coming soon
@@ -417,7 +417,7 @@ export const StoreLanding: React.FC<StoreLandingProps> = ({
 								<button
 									type="button"
 									onClick={onOpenRedeem}
-									className="inline-flex min-h-[46px] shrink-0 whitespace-nowrap items-center gap-2 rounded-xl bg-[#262a30] px-5 text-sm font-semibold text-white transition hover:bg-[#32373f]"
+									className="inline-flex min-h-[48px] shrink-0 whitespace-nowrap items-center gap-2 rounded-xl bg-[#262a30] px-5 text-sm font-semibold text-white transition hover:bg-[#32373f]"
 								>
 									<KeyRound className="h-4 w-4 text-emerald-400" />
 									Activate License
@@ -426,7 +426,14 @@ export const StoreLanding: React.FC<StoreLandingProps> = ({
 						</div>
 
 						<div className="space-y-3">
-							<PWAInstallButton variant="card" />
+							<div className="rounded-xl bg-[#111315] p-4 text-xs text-gray-400 ring-1 ring-white/8">
+								<p className="font-semibold text-gray-200">Install notes</p>
+								<p className="mt-1 leading-relaxed">
+									Android 8.0+ required. Allow &ldquo;Install unknown apps&rdquo; when opening the
+									APK, then tap <span className="text-gray-200">Activate License Key</span> inside
+									the app.
+								</p>
+							</div>
 							<div className="rounded-xl bg-[#111315] p-4 text-xs text-gray-400 ring-1 ring-white/8">
 								<p className="font-semibold text-gray-200">Accepted crypto networks</p>
 								<p className="mt-1 font-mono leading-relaxed text-gray-400">
@@ -440,7 +447,7 @@ export const StoreLanding: React.FC<StoreLandingProps> = ({
 
 			<footer className="border-t border-white/8 py-8 pb-safe">
 				<div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-3 px-4 text-xs text-gray-500 sm:flex-row sm:items-center sm:px-6">
-					<p>{settings.brandName} · One-time crypto licensing</p>
+					<p>{settings.brandName} · Android APK &amp; crypto licensing</p>
 					{settings.supportEmail && (
 						<p>
 							Support:{" "}

@@ -1287,9 +1287,9 @@ export const App: React.FC = () => {
 						showToast(
 							isAndroidBridge
 								? "Activated! Returning to Android app..."
-								: "License activated! Welcome to ChessCompanion.",
+								: `Key ${prof.activeKeyId} activated! Download the Android APK to use it.`,
 						)
-						if (!isAndroidBridge) setRouteMode("studio")
+						if (!isAndroidBridge) setRouteMode("store")
 					}}
 					onOpenCheckout={handleOpenCheckout}
 					onBack={() => setRouteMode("store")}
@@ -1312,7 +1312,6 @@ export const App: React.FC = () => {
 					onSignOut={handleSignOut}
 					onOpenCheckout={handleOpenCheckout}
 					onOpenRedeem={() => setRouteMode("activate")}
-					onOpenStudio={() => setRouteMode(hasStudioAccess ? "studio" : "activate")}
 					onOpenAdmin={() => setRouteMode("admin")}
 				/>
 				{renderCheckout()}
