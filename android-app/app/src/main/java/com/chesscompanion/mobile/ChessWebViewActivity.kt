@@ -95,6 +95,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 	private var defaultUserAgent: String = ""
 	private var desktopMode: Boolean = false
 	private var colorBtn: TextView? = null
+	private var hideNamesBtn: TextView? = null
 	private var nativeEngine: StockfishEngine? = null
 	@Volatile private var nativeSearchId: Int = 0
 	private var popupDialog: AlertDialog? = null
@@ -464,8 +465,29 @@ class ChessWebViewActivity : AppCompatActivity() {
 			}
 		}
 
+		val blurBtn = TextView(this).apply {
+			text = "Blur"
+			textSize = 11f
+			gravity = Gravity.CENTER
+			setTextColor(Color.WHITE)
+			background = GradientDrawable().apply {
+				shape = GradientDrawable.OVAL
+				setColor(Color.argb(235, 38, 42, 48))
+				setStroke(dp(1.2f), Color.argb(120, 255, 255, 255))
+			}
+			elevation = dp(4f).toFloat()
+			setOnClickListener {
+				webView.evaluateJavascript("if (window.ccToggleHideNames) window.ccToggleHideNames();", null)
+			}
+		}
+		hideNamesBtn = blurBtn
+
 		controls.addView(
 			quickColorBtn,
+			LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { rightMargin = dp(8f) },
+		)
+		controls.addView(
+			blurBtn,
 			LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { rightMargin = dp(8f) },
 		)
 		controls.addView(
@@ -643,6 +665,21 @@ class ChessWebViewActivity : AppCompatActivity() {
 					shape = GradientDrawable.OVAL
 					setColor(if (isBlack) Color.rgb(31, 36, 43) else Color.rgb(243, 244, 246))
 					setStroke(strokeW, if (isBlack) Color.argb(160, 255, 255, 255) else Color.argb(140, 0, 0, 0))
+				}
+			}
+		}
+
+		@JavascriptInterface
+		fun onHideNamesUpdated(hidden: Boolean) {
+			val density = resources.displayMetrics.density
+			val strokeW = (1.2f * density).toInt()
+			runOnUiThread {
+				hideNamesBtn?.text = if (hidden) "Show" else "Blur"
+				hideNamesBtn?.setTextColor(if (hidden) Color.rgb(11, 13, 16) else Color.WHITE)
+				hideNamesBtn?.background = GradientDrawable().apply {
+					shape = GradientDrawable.OVAL
+					setColor(if (hidden) Color.rgb(16, 185, 129) else Color.argb(235, 38, 42, 48))
+					setStroke(strokeW, if (hidden) Color.argb(140, 0, 0, 0) else Color.argb(120, 255, 255, 255))
 				}
 			}
 		}

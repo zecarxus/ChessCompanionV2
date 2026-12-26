@@ -14,17 +14,41 @@ import {
 	Play,
 	Plus,
 	RotateCcw,
+	ShieldCheck,
 	SkipBack,
 	SkipForward,
 	SlidersHorizontal,
 	Square as StopIcon,
+	Store,
 	Upload,
 } from "lucide-react"
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from "firebase/auth"
+import { AdminPanel } from "./components/AdminPanel"
+import { CheckoutModal } from "./components/CheckoutModal"
 import { ChessBoard } from "./components/ChessBoard"
 import { FloatingOverlay } from "./components/FloatingOverlay"
+import { LicenseGate } from "./components/LicenseGate"
 import { OfflineIndicator } from "./components/OfflineIndicator"
 import { PWAInstallButton } from "./components/PWAInstallButton"
+import { StoreLanding } from "./components/StoreLanding"
 import { fetchCloudEval, StockfishRunner } from "./engineService"
+import {
+	auth,
+	getExternalAndroidDeviceId,
+	getOrCreateDeviceId,
+	googleProvider,
+} from "./firebase"
+import {
+	checkIsAdmin,
+	DEFAULT_STORE_SETTINGS,
+	isLicenseCurrentlyValid,
+	loadOrCreateUserProfile,
+	loadStoreSettings,
+	notifyAndroidActivated,
+	type LicensePlan,
+	type StoreSettings,
+	type UserProfile,
+} from "./licenseService"
 import {
 	DEFAULT_SETTINGS,
 	EMPTY_EVAL,
@@ -110,7 +134,31 @@ function uciToSanLine(fen: string, uciMoves: string[]): string[] {
 	return sans
 }
 
+type RouteMode = "store" | "activate" | "admin" | "studio"
+
+function detectInitialRoute(): RouteMode {
+	if (typeof window === "undefined") return "store"
+	const params = new URLSearchParams(window.location.search)
+	if (params.get("activate") === "1") return "activate"
+	const view = params.get("view")
+	if (view === "admin") return "admin"
+	if (view === "studio" || params.get("fen") || params.get("pgn") || params.get("text")) return "studio"
+	return "store"
+}
+
 export const App: React.FC = () => {
+	const [routeMode, setRouteMode] = useState<RouteMode>(detectInitialRoute)
+	const [storeSettings, setStoreSettings] = useState<StoreSettings>(DEFAULT_STORE_SETTINGS)
+	const [authReady, setAuthReady] = useState(false)
+	const [fbUser, setFbUser] = useState<User | null>(null)
+	const [userProfile, setUserProfile] = useState<UserProfile | null>(null)
+	const [isAdmin, setIsAdmin] = useState(false)
+	const [checkoutOpen, setCheckoutOpen] = useState(false)
+	const [checkoutPlan, setCheckoutPlan] = useState<LicensePlan>("yearly")
+	const [prefillKey, setPrefillKey] = useState("")
+	const deviceId = useMemo(() => getOrCreateDeviceId(), [])
+	const isAndroidBridge = useMemo(() => Boolean(getExternalAndroidDeviceId()), [])
+
 	const [settings, setSettings] = useState<AppSettings>(loadSettings)
 	const [activeTab, setActiveTab] = useState<TabId>("board")
 	const [desktopTab, setDesktopTab] = useState<Exclude<TabId, "board">>("lines")
@@ -160,6 +208,81 @@ export const App: React.FC = () => {
 		setToastMsg(msg)
 		if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current)
 		toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2600)
+	}, [])
+
+	// Load public storefront settings once on boot
+	useEffect(() => {
+		loadStoreSettings()
+			.then((data) => setStoreSettings(data))
+			.catch(() => {
+				// Keep sensible defaults if offline/uninitialized
+			})
+	}, [])
+
+	// Subscribe to Firebase Auth & hydrate user profile/admin status
+	useEffect(() => {
+		const unsub = onAuthStateChanged(auth, async (nextUser) => {
+			setFbUser(nextUser)
+			if (!nextUser) {
+				setUserProfile(null)
+				setIsAdmin(false)
+				setAuthReady(true)
+				return
+			}
+			try {
+				const [prof, adminFlag] = await Promise.all([
+					loadOrCreateUserProfile(nextUser),
+					checkIsAdmin(nextUser),
+				])
+				setUserProfile(prof)
+				setIsAdmin(adminFlag)
+				if (isAndroidBridge && isLicenseCurrentlyValid(prof) && prof.boundDeviceId === deviceId) {
+					notifyAndroidActivated({
+						keyId: prof.activeKeyId,
+						uid: prof.uid,
+						plan:
+							prof.licensePlan === "monthly" || prof.licensePlan === "yearly"
+								? prof.licensePlan
+								: "lifetime",
+						deviceId,
+						expiresAtMs: prof.expiresAtMs,
+					})
+				}
+			} catch {
+				// Errors logged by handleFirestoreError
+			} finally {
+				setAuthReady(true)
+			}
+		})
+		return () => unsub()
+	}, [deviceId, isAndroidBridge])
+
+	const hasStudioAccess = isAdmin || isLicenseCurrentlyValid(userProfile)
+
+	const handleSignIn = useCallback(async () => {
+		try {
+			await signInWithPopup(auth, googleProvider)
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : "Sign-in cancelled."
+			if (!msg.includes("popup-closed-by-user")) {
+				showToast("Google sign-in failed. Please allow popups and try again.")
+			}
+		}
+	}, [showToast])
+
+	const handleSignOut = useCallback(async () => {
+		try {
+			await signOut(auth)
+			setRouteMode("store")
+			showToast("Signed out")
+		} catch {
+			showToast("Sign-out failed")
+		}
+	}, [showToast])
+
+	const handleOpenCheckout = useCallback((plan: LicensePlan) => {
+		setCheckoutPlan(plan)
+		setCheckoutOpen(true)
 	}, [])
 
 	// Persist settings
@@ -1098,6 +1221,106 @@ export const App: React.FC = () => {
 		</div>
 	)
 
+	const renderToast = () =>
+		toastMsg ? (
+			<div
+				role="status"
+				className="pointer-events-none fixed top-16 left-1/2 z-[60] -translate-x-1/2 rounded-xl bg-[#262a30] px-4 py-2 text-xs font-semibold text-white shadow-xl ring-1 ring-white/12 whitespace-nowrap"
+			>
+				{toastMsg}
+			</div>
+		) : null
+
+	const renderCheckout = () => (
+		<CheckoutModal
+			open={checkoutOpen}
+			initialPlan={checkoutPlan}
+			settings={storeSettings}
+			user={fbUser}
+			deviceId={deviceId}
+			onClose={() => setCheckoutOpen(false)}
+			onSignIn={handleSignIn}
+			onUseKey={(keyId) => {
+				setCheckoutOpen(false)
+				setPrefillKey(keyId)
+				setRouteMode("activate")
+			}}
+			onToast={showToast}
+		/>
+	)
+
+	if (!authReady && (routeMode === "admin" || routeMode === "studio")) {
+		return (
+			<div className="flex min-h-[100dvh] items-center justify-center bg-[#111315] text-sm text-gray-400">
+				Loading account...
+			</div>
+		)
+	}
+
+	if (routeMode === "admin" && isAdmin && fbUser) {
+		return (
+			<>
+				<AdminPanel
+					user={fbUser}
+					settings={storeSettings}
+					onSettingsUpdated={setStoreSettings}
+					onBack={() => setRouteMode("store")}
+					onToast={showToast}
+				/>
+				{renderCheckout()}
+				{renderToast()}
+			</>
+		)
+	}
+
+	if (routeMode === "activate" || (routeMode === "studio" && !hasStudioAccess)) {
+		return (
+			<>
+				<LicenseGate
+					user={fbUser}
+					deviceId={deviceId}
+					isAndroidBridge={isAndroidBridge}
+					prefillKey={prefillKey}
+					onSignIn={handleSignIn}
+					onActivated={(prof) => {
+						setUserProfile(prof)
+						showToast(
+							isAndroidBridge
+								? "Activated! Returning to Android app..."
+								: "License activated! Welcome to ChessCompanion.",
+						)
+						if (!isAndroidBridge) setRouteMode("studio")
+					}}
+					onOpenCheckout={handleOpenCheckout}
+					onBack={() => setRouteMode("store")}
+				/>
+				{renderCheckout()}
+				{renderToast()}
+			</>
+		)
+	}
+
+	if (routeMode === "store" || routeMode === "admin") {
+		return (
+			<>
+				<StoreLanding
+					settings={storeSettings}
+					user={fbUser}
+					profile={userProfile}
+					isAdmin={isAdmin}
+					onSignIn={handleSignIn}
+					onSignOut={handleSignOut}
+					onOpenCheckout={handleOpenCheckout}
+					onOpenRedeem={() => setRouteMode("activate")}
+					onOpenStudio={() => setRouteMode(hasStudioAccess ? "studio" : "activate")}
+					onOpenAdmin={() => setRouteMode("admin")}
+				/>
+				{renderCheckout()}
+				{renderToast()}
+			</>
+		)
+	}
+
 	return (
 		<div className="flex min-h-[100dvh] flex-col bg-[#111315] text-gray-100">
 			{/* Compact sticky top header (48px, well within 15% mobile cap) */}
@@ -1107,7 +1330,27 @@ export const App: React.FC = () => {
 						ChessCompanion
 					</span>
 
-					<div className="flex items-center gap-2 shrink-0">
+					<div className="flex items-center gap-1.5 shrink-0">
+						<button
+							type="button"
+							onClick={() => setRouteMode("store")}
+							aria-label="Storefront"
+							title="Storefront & license"
+							className="flex h-10 w-10 items-center justify-center rounded-lg text-gray-300 transition hover:bg-white/8 hover:text-white"
+						>
+							<Store className="h-4.5 w-4.5" />
+						</button>
+						{isAdmin && (
+							<button
+								type="button"
+								onClick={() => setRouteMode("admin")}
+								aria-label="Owner Admin"
+								title="Owner Admin Panel"
+								className="flex h-10 w-10 items-center justify-center rounded-lg text-emerald-400 transition hover:bg-white/8"
+							>
+								<ShieldCheck className="h-4.5 w-4.5" />
+							</button>
+						)}
 						<button
 							type="button"
 							onClick={() =>
@@ -1228,15 +1471,8 @@ export const App: React.FC = () => {
 				/>
 			)}
 
-			{/* Toast feedback */}
-			{toastMsg && (
-				<div
-					role="status"
-					className="pointer-events-none fixed top-16 left-1/2 z-50 -translate-x-1/2 rounded-xl bg-[#262a30] px-4 py-2 text-xs font-semibold text-white shadow-xl ring-1 ring-white/12 whitespace-nowrap"
-				>
-					{toastMsg}
-				</div>
-			)}
+			{renderCheckout()}
+			{renderToast()}
 		</div>
 	)
 }

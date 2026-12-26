@@ -44,10 +44,51 @@ class MainActivity : AppCompatActivity() {
 			}
 		}
 
+	private lateinit var licenseBannerText: TextView
+	private lateinit var licenseActionBtn: Button
+
+	private val licenseLauncher =
+		registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+			if (result.resultCode == Activity.RESULT_OK) {
+				refreshLicenseBanner()
+			}
+		}
+
 	private val notificationPermissionLauncher =
 		registerForActivityResult(ActivityResultContracts.RequestPermission()) {
 			requestScreenCapture()
 		}
+
+	private fun refreshLicenseBanner() {
+		if (!::licenseBannerText.isInitialized || !::licenseActionBtn.isInitialized) return
+		val active = LicenseManager.isLicenseActive(this)
+		if (active) {
+			val planLabel = when (LicenseManager.getActivePlan(this)) {
+				"yearly" -> "Yearly Access"
+				"lifetime" -> "Lifetime Pro"
+				else -> "Monthly Pass"
+			}
+			licenseBannerText.text = "Licensed: $planLabel · ${LicenseManager.getActiveKeyId(this)}"
+			licenseBannerText.setTextColor(Color.rgb(52, 211, 153))
+			licenseActionBtn.text = "Manage / Switch Key"
+		} else {
+			licenseBannerText.text = "Locked · Activate a one-time license key to unlock overlays on this device (${LicenseManager.getDeviceId(this).take(14)})."
+			licenseBannerText.setTextColor(Color.rgb(251, 191, 36))
+			licenseActionBtn.text = "Activate License Key"
+		}
+	}
+
+	private fun ensureLicensed(): Boolean {
+		if (LicenseManager.isLicenseActive(this)) return true
+		Toast.makeText(this, "Activate your license key first to unlock overlays.", Toast.LENGTH_SHORT).show()
+		licenseLauncher.launch(Intent(this, LicenseActivity::class.java))
+		return false
+	}
+
+	override fun onResume() {
+		super.onResume()
+		refreshLicenseBanner()
+	}
 
 	override fun onCreate(savedInstanceState: Bundle?) {
 		super.onCreate(savedInstanceState)
@@ -69,11 +110,43 @@ class MainActivity : AppCompatActivity() {
 			text = "Native Android port preserving zecarxus/ChessCompanionV1 with WebView injection for any chess link and system-wide screen overlay."
 			textSize = 14f
 			setTextColor(Color.rgb(156, 163, 175))
-			setPadding(0, dp(6f), 0, dp(18f))
+			setPadding(0, dp(6f), 0, dp(14f))
 		}
 
 		container.addView(title)
 		container.addView(subtitle)
+
+		licenseBannerText = TextView(this).apply {
+			textSize = 12f
+			setPadding(0, 0, 0, dp(8f))
+		}
+		licenseActionBtn = Button(this).apply {
+			isAllCaps = false
+			setTextColor(Color.rgb(11, 13, 16))
+			setBackgroundColor(Color.rgb(16, 185, 129))
+			setOnClickListener {
+				licenseLauncher.launch(Intent(this@MainActivity, LicenseActivity::class.java))
+			}
+		}
+		container.addView(
+			LinearLayout(this).apply {
+				orientation = LinearLayout.VERTICAL
+				background = GradientDrawable().apply {
+					cornerRadius = dp(10f).toFloat()
+					setColor(Color.rgb(26, 29, 33))
+				}
+				setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+				layoutParams = LinearLayout.LayoutParams(
+					LinearLayout.LayoutParams.MATCH_PARENT,
+					LinearLayout.LayoutParams.WRAP_CONTENT,
+				).apply {
+					bottomMargin = dp(14f)
+				}
+				addView(licenseBannerText)
+				addView(licenseActionBtn)
+			},
+		)
+		refreshLicenseBanner()
 
 		container.addView(
 			modeCard(
@@ -251,6 +324,7 @@ class MainActivity : AppCompatActivity() {
 					setTextColor(Color.WHITE)
 					setBackgroundColor(Color.rgb(46, 51, 58))
 					setOnClickListener {
+						if (!ensureLicensed()) return@setOnClickListener
 						val normalized = ChessWebViewActivity.normalizeUrl(urlInput.text?.toString())
 						if (normalized == null) {
 							Toast.makeText(
@@ -271,6 +345,7 @@ class MainActivity : AppCompatActivity() {
 	}
 
 	private fun openSite(url: String) {
+		if (!ensureLicensed()) return
 		val intent = Intent(this, ChessWebViewActivity::class.java).apply {
 			putExtra(ChessWebViewActivity.EXTRA_START_URL, url)
 		}
@@ -278,6 +353,7 @@ class MainActivity : AppCompatActivity() {
 	}
 
 	private fun startOverlayFlow() {
+		if (!ensureLicensed()) return
 		if (!Settings.canDrawOverlays(this)) {
 			Toast.makeText(this, "Allow 'Display over other apps' first.", Toast.LENGTH_LONG).show()
 			val intent = Intent(

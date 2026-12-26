@@ -66,6 +66,7 @@ const html = `
 		<button class="cc-button" style="padding-left: 8px; padding-right: 8px" id="cc-ml-plus-button">+</button>
 		<button class="cc-button" style="padding-left: 10px; padding-right: 10px" id="cc-ml-minus-button">-</button>
 		<button class="cc-button" id="cc-toggle-boxes-button">Hide boxes</button>
+		<button class="cc-button" id="cc-toggle-names-button">Hide names</button>
 
 		<br />
 
@@ -614,6 +615,77 @@ export const loadPopup = () => {
 			toggleBoxesButton.innerText = "Show boxes"
 		}
 	})
+
+	/* ----------------------------- Hide usernames ----------------------------- */
+	const toggleNamesButton = document.getElementById("cc-toggle-names-button") as HTMLButtonElement
+	const HIDE_NAMES_STYLE_ID = "cc-hide-usernames-style"
+	const HIDE_NAMES_CSS = `
+		body:not(#cc-never) .user-tagline-username,
+		body:not(#cc-never) [data-test-element="user-tagline-username"],
+		body:not(#cc-never) .user-username-component,
+		body:not(#cc-never) .cc-user-username-component,
+		body:not(#cc-never) .user-tagline-component .user-tagline-title,
+		body:not(#cc-never) .user-username-link,
+		body:not(#cc-never) .player-component .player-tagline a,
+		body:not(#cc-never) .chat-message-header .username,
+		body:not(#cc-never) .ruser .user-link,
+		body:not(#cc-never) .ruser-top .user-link,
+		body:not(#cc-never) .ruser-bottom .user-link,
+		body:not(#cc-never) .game__meta__players .user-link,
+		body:not(#cc-never) .crosstable .user-link,
+		body:not(#cc-never) .mchat__messages .user-link,
+		body:not(#cc-never) .players .user-link,
+		body:not(#cc-never) a.user-link,
+		body:not(#cc-never) [class*="username" i]:not(.cc-parent):not(.cc-parent *),
+		body:not(#cc-never) [class*="player-name" i]:not(.cc-parent):not(.cc-parent *),
+		body:not(#cc-never) [class*="playerName" i]:not(.cc-parent):not(.cc-parent *),
+		body:not(#cc-never) [data-testid*="username" i]:not(.cc-parent):not(.cc-parent *),
+		body:not(#cc-never) [data-testid*="player-name" i]:not(.cc-parent):not(.cc-parent *) {
+			filter: blur(7px) !important;
+			user-select: none !important;
+			-webkit-user-select: none !important;
+			transition: filter 0.15s ease !important;
+		}
+		.cc-parent, .cc-parent * {
+			filter: none !important;
+		}
+	`
+
+	let namesHidden = localStorage.getItem("cc-hide-usernames") === "true"
+
+	const applyHideNames = (hidden: boolean, showToast = false) => {
+		namesHidden = hidden
+		localStorage.setItem("cc-hide-usernames", hidden ? "true" : "false")
+		const existing = document.getElementById(HIDE_NAMES_STYLE_ID)
+		if (hidden) {
+			if (!existing) {
+				const styleEl = document.createElement("style")
+				styleEl.id = HIDE_NAMES_STYLE_ID
+				styleEl.textContent = HIDE_NAMES_CSS
+				document.head.appendChild(styleEl)
+			}
+			toggleNamesButton.innerText = "Show names"
+			styleChoiceBtn(toggleNamesButton, true)
+			if (showToast) toast("Usernames blurred", "#10b981")
+		} else {
+			existing?.remove()
+			toggleNamesButton.innerText = "Hide names"
+			styleChoiceBtn(toggleNamesButton, false)
+			if (showToast) toast("Usernames visible", "#413931")
+		}
+		const bridge = (window as unknown as {
+			ChessCompanionNative?: { onHideNamesUpdated?: (h: boolean) => void }
+		}).ChessCompanionNative
+		bridge?.onHideNamesUpdated?.(hidden)
+	}
+
+	applyHideNames(namesHidden, false)
+	toggleNamesButton.addEventListener("click", () => applyHideNames(!namesHidden, true))
+	;(window as unknown as { ccToggleHideNames?: () => boolean; ccGetHideNames?: () => boolean }).ccToggleHideNames = () => {
+		applyHideNames(!namesHidden, true)
+		return namesHidden
+	}
+	;(window as unknown as { ccGetHideNames?: () => boolean }).ccGetHideNames = () => namesHidden
 
 	/* -------------------------------- Max depth ------------------------------- */
 	const currentMaxDepth = document.getElementById("cc-current-max-depth") as HTMLSpanElement
