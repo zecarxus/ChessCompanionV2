@@ -9,6 +9,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
@@ -369,9 +370,54 @@ class ChessWebViewActivity : AppCompatActivity() {
 					return super.shouldInterceptRequest(view, request)
 				}
 
+				private val webglPreserveHookJs = """
+					(function() {
+						if (window.__ccWebglHooked) return;
+						window.__ccWebglHooked = true;
+						var orig = HTMLCanvasElement.prototype.getContext;
+						HTMLCanvasElement.prototype.getContext = function(type, attrs) {
+							if (type === "webgl2" || type === "webgl" || type === "experimental-webgl") {
+								var next = {};
+								if (attrs && typeof attrs === "object") {
+									for (var k in attrs) next[k] = attrs[k];
+								}
+								next.preserveDrawingBuffer = true;
+								return orig.call(this, type, next);
+							}
+							return orig.call(this, type, attrs);
+						};
+					})();
+				""".trimIndent()
+
+				override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+					super.onPageStarted(view, url, favicon)
+					val lower = url?.lowercase().orEmpty()
+					if ((lower.startsWith("http://") || lower.startsWith("https://")) && !isAuthOrCaptchaHost(url)) {
+						val resolvedMode = if (siteMode == "chesspoint" || lower.contains("chesspoint")) "chesspoint" else siteMode
+						val quotedMode = JSONObject.quote(resolvedMode)
+						view?.evaluateJavascript("window.__ccSiteMode = $quotedMode;\n$webglPreserveHookJs", null)
+					}
+				}
+
 				override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
 					val uri = request?.url ?: return false
 					return handleExternalScheme(uri)
+				}
+
+				override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+					super.doUpdateVisitedHistory(view, url, isReload)
+					if ((url?.startsWith("http://") == true || url?.startsWith("https://") == true) && !isAuthOrCaptchaHost(url)) {
+						val lower = url.lowercase()
+						val resolvedMode = if (siteMode == "chesspoint" || lower.contains("chesspoint")) "chesspoint" else siteMode
+						val quotedMode = JSONObject.quote(resolvedMode)
+						webView.evaluateJavascript(
+							"window.__ccSiteMode = $quotedMode; if (!window.__ccInitialized) { 'NEED_INJECT'; } else { if (window.__ccOnRouteChange) window.__ccOnRouteChange(); 'OK'; }",
+						) { res ->
+							if (res?.contains("NEED_INJECT") == true) {
+								injectExtension()
+							}
+						}
+					}
 				}
 
 				override fun onPageFinished(view: WebView?, url: String?) {

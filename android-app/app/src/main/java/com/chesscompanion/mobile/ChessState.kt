@@ -159,7 +159,7 @@ class ChessState {
 			return listOf("${bestMove1.first}${bestMove1.second}")
 		}
 
-		// 2. Color-strict 2-ply search (triggers even when baseOccMismatch == 1 for fast AI capture+recapture!)
+		// 2. Color-strict 2-ply search (triggers even when baseOccMismatch == 1 for fast AI capture+recapture or castling + AI reply!)
 		if (baseOccMismatch in 1..10 || baseColorMismatch >= 1) {
 			val mismatchedSquares = collectMismatchedSquares(occ, isWhite, ignoreMask)
 			val candidate1 = moves1.filter { it.first in mismatchedSquares || it.second in mismatchedSquares }
@@ -167,9 +167,13 @@ class ChessState {
 			var bestPairColor = Int.MAX_VALUE
 			var bestPairScore = Int.MAX_VALUE
 			var bestPairOcc = Int.MAX_VALUE
+			var bestAltPair: Pair<Pair<String, String>, Pair<String, String>>? = null
+			var bestAltColor = Int.MAX_VALUE
+			var bestAltScore = Int.MAX_VALUE
 			val turn2White = !turn1White
 
 			for (m1 in candidate1) {
+				val isCastle1 = isCastlingPair(m1.first, m1.second)
 				if (!applyMove(m1.first, m1.second)) continue
 				val moves2 = generateLegalMoves()
 				val fenAfter1 = toFen()
@@ -177,9 +181,10 @@ class ChessState {
 				for (m2 in moves2) {
 					if (m2.first !in mismatchedSquares && m2.second !in mismatchedSquares) continue
 					if (!isDestColorValid(m2.second, turn2White, occ, isWhite, ignoreMask)) continue
-					if (m1.second != m2.first && m1.second != m2.second &&
-						!isDestColorValid(m1.second, turn1White, occ, isWhite, ignoreMask)
-					) {
+					val dest1Valid = m1.second == m2.first ||
+						m1.second == m2.second ||
+						isDestColorValid(m1.second, turn1White, occ, isWhite, ignoreMask)
+					if (!dest1Valid && !isCastle1) {
 						continue
 					}
 					if (!applyMove(m2.first, m2.second)) continue
@@ -187,11 +192,19 @@ class ChessState {
 					val c = countColorMismatch(occ, isWhite, ignoreMask)
 					val s = occupancyScore(occ, isWhite, ignoreMask)
 					restoreTemp(fenAfter1, histAfter1)
-					if (o < bestPairOcc || (o == bestPairOcc && (c < bestPairColor || (c == bestPairColor && s < bestPairScore)))) {
-						bestPairOcc = o
-						bestPairColor = c
-						bestPairScore = s
-						bestPair = m1 to m2
+					if (dest1Valid) {
+						if (o < bestPairOcc || (o == bestPairOcc && (c < bestPairColor || (c == bestPairColor && s < bestPairScore)))) {
+							bestPairOcc = o
+							bestPairColor = c
+							bestPairScore = s
+							bestPair = m1 to m2
+						}
+					} else if (o == 0 && c <= 1) {
+						if (c < bestAltColor || (c == bestAltColor && s < bestAltScore)) {
+							bestAltColor = c
+							bestAltScore = s
+							bestAltPair = m1 to m2
+						}
 					}
 				}
 				restoreTemp(savedFen, savedHistorySize)
@@ -212,6 +225,12 @@ class ChessState {
 			}
 			if (bestPair != null && bestPairOcc == 0 && bestPairColor <= 2) {
 				val (m1, m2) = bestPair
+				applyMove(m1.first, m1.second)
+				applyMove(m2.first, m2.second)
+				return listOf("${m1.first}${m1.second}", "${m2.first}${m2.second}")
+			}
+			if (bestAltPair != null && bestAltColor <= 1) {
+				val (m1, m2) = bestAltPair
 				applyMove(m1.first, m1.second)
 				applyMove(m2.first, m2.second)
 				return listOf("${m1.first}${m1.second}", "${m2.first}${m2.second}")
@@ -264,6 +283,10 @@ class ChessState {
 		// Intentionally do NOT apply speculative fallback moves — corrupted state causes permanent desync.
 		return emptyList()
 	}
+
+	private fun isCastlingPair(fromSq: String, toSq: String): Boolean =
+		(fromSq == "e1" && (toSq == "g1" || toSq == "c1") && board[7][4] == 'K') ||
+			(fromSq == "e8" && (toSq == "g8" || toSq == "c8") && board[0][4] == 'k')
 
 	private fun isDestColorValid(
 		toSq: String,
@@ -406,7 +429,7 @@ class ChessState {
 		var fallbackMatch: List<Pair<String, String>>? = null
 		val moves1 = generateLegalMoves()
 		for (m1 in moves1) {
-			if (!isDestColorValid(m1.second, t1White, occ, isWhite, ignoreMask)) continue
+			if (!isDestColorValid(m1.second, t1White, occ, isWhite, ignoreMask) && !isCastlingPair(m1.first, m1.second)) continue
 			if (!applyMove(m1.first, m1.second)) continue
 			val c = countColorMismatch(occ, isWhite, ignoreMask)
 			val o = countOccMismatch(occ, ignoreMask)
@@ -461,6 +484,14 @@ class ChessState {
 		}
 
 		val moving = board[f.first][f.second]
+		// Verify castling rook is still on its corner square so stale O-O / O-O-O arrows drop immediately.
+		if (moving == 'K' && f.first == 7 && f.second == 4) {
+			if (t.first == 7 && t.second == 6 && 63 < ignoreMask.size && !ignoreMask[63] && (!occ[63] || !isWhite[63])) return false
+			if (t.first == 7 && t.second == 2 && 56 < ignoreMask.size && !ignoreMask[56] && (!occ[56] || !isWhite[56])) return false
+		} else if (moving == 'k' && f.first == 0 && f.second == 4) {
+			if (t.first == 0 && t.second == 6 && 7 < ignoreMask.size && !ignoreMask[7] && (!occ[7] || isWhite[7])) return false
+			if (t.first == 0 && t.second == 2 && 0 < ignoreMask.size && !ignoreMask[0] && (!occ[0] || isWhite[0])) return false
+		}
 		if (moving == 'P' || moving == 'p') {
 			val isStraightPush = f.second == t.second
 			if (isStraightPush && tIdx < ignoreMask.size && !ignoreMask[tIdx] && occ[tIdx]) {

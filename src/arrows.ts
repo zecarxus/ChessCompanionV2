@@ -127,8 +127,27 @@ export const setCanvasNormRect = (rect: { rx: number; ry: number; rw: number; rh
 	if (changed) syncCanvasOverlayRect(true)
 }
 
+export const resetArrowsState = () => {
+	canvasNormRect = { rx: 0, ry: 0, rw: 1, rh: 1 }
+	lastCanvasRectKey = ""
+	lastOverlaySyncMs = 0
+	lastSignature = ""
+	if (arrows && arrows.parentElement) {
+		arrows.remove()
+	}
+	arrows = null
+	attachedTargetBoard = null
+	defsEl = null
+}
+
+const needsExternalRectSync = (el: HTMLElement | null): boolean =>
+	!!el && (el.tagName === "CANVAS" || el.tagName.toUpperCase() === "SVG")
+
 const syncCanvasOverlayRect = (force = false) => {
-	if (!arrows || !attachedTargetBoard || attachedTargetBoard.tagName !== "CANVAS") return
+	if (!arrows || !attachedTargetBoard || !attachedTargetBoard.isConnected) return
+	const isCanvas = attachedTargetBoard.tagName === "CANVAS"
+	const isSvg = attachedTargetBoard.tagName.toUpperCase() === "SVG"
+	if (!isCanvas && !isSvg) return
 	const parent = arrows.parentElement
 	if (!parent) return
 	const now = Date.now()
@@ -137,10 +156,11 @@ const syncCanvasOverlayRect = (force = false) => {
 	const bRect = attachedTargetBoard.getBoundingClientRect()
 	const pRect = parent.getBoundingClientRect()
 	if (bRect.width <= 0 || bRect.height <= 0) return
-	const gridLeft = bRect.left + bRect.width * canvasNormRect.rx
-	const gridTop = bRect.top + bRect.height * canvasNormRect.ry
-	const gridW = bRect.width * canvasNormRect.rw
-	const gridH = bRect.height * canvasNormRect.rh
+	const norm = isCanvas ? canvasNormRect : { rx: 0, ry: 0, rw: 1, rh: 1 }
+	const gridLeft = bRect.left + bRect.width * norm.rx
+	const gridTop = bRect.top + bRect.height * norm.ry
+	const gridW = bRect.width * norm.rw
+	const gridH = bRect.height * norm.rh
 	const leftPx = gridLeft - pRect.left - parent.clientLeft + parent.scrollLeft
 	const topPx = gridTop - pRect.top - parent.clientTop + parent.scrollTop
 	const rectKey = `${leftPx.toFixed(1)}|${topPx.toFixed(1)}|${gridW.toFixed(1)}|${gridH.toFixed(1)}`
@@ -245,7 +265,7 @@ export const areArrowsHidden = () => arrows?.style.display === "none"
 export const isArrowsAttached = (targetBoard?: HTMLElement | null): boolean => {
 	if (!arrows || !arrows.isConnected) return false
 	if (targetBoard) {
-		if (targetBoard.tagName === "CANVAS") {
+		if (needsExternalRectSync(targetBoard)) {
 			if (attachedTargetBoard !== targetBoard) return false
 			syncCanvasOverlayRect()
 			return true
@@ -263,26 +283,39 @@ export const loadArrows = (targetBoard?: HTMLElement | null) => {
 			document.querySelector("cg-board")) as HTMLElement | null)
 	if (!chessBoard) throw new Error("No chess board found")
 
-	const isCanvas = chessBoard.tagName === "CANVAS"
-	const hostEl = isCanvas ? (chessBoard.parentElement ?? chessBoard.ownerDocument?.body) : chessBoard
+	const doc = chessBoard.ownerDocument ?? document
+	const isExtSynced = needsExternalRectSync(chessBoard)
+	const inShadowOrFlutter =
+		(typeof ShadowRoot !== "undefined" && chessBoard.getRootNode() instanceof ShadowRoot) ||
+		!!chessBoard.closest("flutter-view, flt-glass-pane, flt-scene-host, flt-canvas-container")
+	const hostEl = isExtSynced
+		? (inShadowOrFlutter ? doc.body : (chessBoard.parentElement ?? doc.body))
+		: chessBoard
 	if (!hostEl) throw new Error("No chess board container found")
 
-	if (arrows && arrows.isConnected && ((isCanvas && attachedTargetBoard === chessBoard && arrows.parentElement === hostEl) || (!isCanvas && arrows.parentElement === hostEl))) {
-		if (isCanvas) syncCanvasOverlayRect()
+	if (
+		arrows &&
+		arrows.isConnected &&
+		((isExtSynced && attachedTargetBoard === chessBoard && arrows.parentElement === hostEl) ||
+			(!isExtSynced && arrows.parentElement === hostEl))
+	) {
+		if (isExtSynced) syncCanvasOverlayRect()
 		return
 	}
 	if (arrows && arrows.parentElement) {
 		arrows.remove()
 	}
 
-	const doc = chessBoard.ownerDocument ?? document
 	attachedTargetBoard = chessBoard
 	arrows = doc.createElementNS("http://www.w3.org/2000/svg", "svg")
 	arrows.setAttribute("viewBox", "0 0 100 100")
 	arrows.setAttribute("preserveAspectRatio", "none")
 	arrows.style.position = "absolute"
-	if (!isCanvas) {
+	arrows.style.gridArea = "auto"
+	if (!isExtSynced) {
 		arrows.style.inset = "0"
+		arrows.style.left = "0"
+		arrows.style.top = "0"
 		arrows.style.width = "100%"
 		arrows.style.height = "100%"
 	}
@@ -304,7 +337,7 @@ export const loadArrows = (targetBoard?: HTMLElement | null) => {
 	const computedPos = winView.getComputedStyle(hostEl).position
 	if (computedPos === "static") hostEl.style.position = "relative"
 	hostEl.appendChild(arrows)
-	if (isCanvas) {
+	if (isExtSynced) {
 		ensureCanvasListeners()
 		syncCanvasOverlayRect(true)
 	}

@@ -21,7 +21,9 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
@@ -91,6 +93,12 @@ class OverlayService : Service() {
 	private var isScanning: Boolean = false
 	private var isStopping: Boolean = false
 	private var evalJobToken: Int = 0
+	private val mainHandler = Handler(Looper.getMainLooper())
+	private val mismatchRecheckRunnable = Runnable {
+		if (isScanning && !isStopping) {
+			scanner?.forceEmitNextFrame()
+		}
+	}
 
 	private var statusText: TextView? = null
 	private var bestMoveText: TextView? = null
@@ -262,6 +270,7 @@ class OverlayService : Service() {
 
 	override fun onDestroy() {
 		super.onDestroy()
+		mainHandler.removeCallbacks(mismatchRecheckRunnable)
 		scanner?.release()
 		stockfish?.destroy()
 		mediaProjection?.stop()
@@ -459,6 +468,7 @@ class OverlayService : Service() {
 					val turnColor = chessState.getTurnColor()
 					val shouldAnalyze = settings.turnFilter == TurnFilter.BOTH || turnColor == settings.sideColor
 					if (applied.isNotEmpty()) {
+						mainHandler.removeCallbacks(mismatchRecheckRunnable)
 						consecutiveMismatchFrames = 0
 						isOutOfSync = false
 						updateBubbleState(active = true, outOfSync = false)
@@ -481,8 +491,13 @@ class OverlayService : Service() {
 							evalTurnColor != turnColor ||
 							chessState.isMoveConsistentWithScreen(bestUci, evalTurnColor, occ, isWhite, ignoreMask)
 						if (!cleanMatch || !evalConsistent) {
+							// Erase stale impossible arrows immediately (e.g. e1->g1 after king already left e1).
+							if (!evalConsistent && mismatch > 0) {
+								clearActiveEval()
+							}
 							consecutiveMismatchFrames++
-							val threshold = if (mismatch >= 3 || colorMismatch >= 3) 3 else 5
+							val threshold = if (!evalConsistent || mismatch >= 2 || colorMismatch >= 2) 2 else 4
+							mainHandler.removeCallbacks(mismatchRecheckRunnable)
 							if (consecutiveMismatchFrames >= threshold) {
 								isOutOfSync = true
 								updateBubbleState(active = true, outOfSync = true)
@@ -492,8 +507,14 @@ class OverlayService : Service() {
 								} else {
 									"Out of sync (${mismatch}occ/${colorMismatch}col) — tap W↔B, Paste FEN, or Reset"
 								}
+								// Gentle background retry every 700ms so stabilized/reset boards auto-heal without manual Reset.
+								mainHandler.postDelayed(mismatchRecheckRunnable, 700L)
+							} else {
+								// Re-poll static board so consecutiveMismatchFrames never deadlocks at 1.
+								mainHandler.postDelayed(mismatchRecheckRunnable, 180L)
 							}
 						} else {
+							mainHandler.removeCallbacks(mismatchRecheckRunnable)
 							consecutiveMismatchFrames = 0
 							isOutOfSync = false
 							updateBubbleState(active = true, outOfSync = false)
@@ -508,6 +529,7 @@ class OverlayService : Service() {
 			},
 			onBoardDetected = { bounds ->
 				serviceScope.launch {
+					mainHandler.removeCallbacks(mismatchRecheckRunnable)
 					settings.boardBounds = RectF(bounds)
 					savePrefs()
 					isScanning = true
@@ -535,6 +557,7 @@ class OverlayService : Service() {
 			},
 			onBoardLost = {
 				serviceScope.launch {
+					mainHandler.removeCallbacks(mismatchRecheckRunnable)
 					clearActiveEval()
 					isOutOfSync = false
 					isScanning = false
@@ -550,6 +573,7 @@ class OverlayService : Service() {
 			},
 			onProjectionStopped = {
 				serviceScope.launch {
+					mainHandler.removeCallbacks(mismatchRecheckRunnable)
 					mediaProjection = null
 					isScanning = false
 					isOutOfSync = false
@@ -874,6 +898,7 @@ class OverlayService : Service() {
 			if (isScanning) {
 				isStopping = true
 				startBtn?.text = "Stopping..."
+				mainHandler.removeCallbacks(mismatchRecheckRunnable)
 				evalJobToken++
 				scanner?.pause()
 				stockfish?.stop()
@@ -925,6 +950,7 @@ class OverlayService : Service() {
 					if (parts.size >= 2) {
 						parts[1] = if (parts[1] == "w") "b" else "w"
 						chessState.loadFen(parts.joinToString(" "))
+						mainHandler.removeCallbacks(mismatchRecheckRunnable)
 						isOutOfSync = false
 						consecutiveMismatchFrames = 0
 						updateBubbleState(active = isScanning, outOfSync = false)
@@ -938,6 +964,7 @@ class OverlayService : Service() {
 				},
 				smallButton("Undo") {
 					if (chessState.undo()) {
+						mainHandler.removeCallbacks(mismatchRecheckRunnable)
 						isOutOfSync = false
 						consecutiveMismatchFrames = 0
 						updateBubbleState(active = isScanning, outOfSync = false)
@@ -949,6 +976,7 @@ class OverlayService : Service() {
 				},
 				smallButton("Reset") {
 					chessState.reset()
+					mainHandler.removeCallbacks(mismatchRecheckRunnable)
 					isOutOfSync = false
 					consecutiveMismatchFrames = 0
 					lastScreenOcc = null
@@ -983,6 +1011,7 @@ class OverlayService : Service() {
 					val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 					val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
 					if (clipText.isNotEmpty() && chessState.loadFen(clipText)) {
+						mainHandler.removeCallbacks(mismatchRecheckRunnable)
 						isOutOfSync = false
 						consecutiveMismatchFrames = 0
 						updateBubbleState(active = isScanning, outOfSync = false)

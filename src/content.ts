@@ -1,5 +1,5 @@
 import { Chess, type Color } from "chess.js"
-import { setCanvasNormRect } from "./arrows.js"
+import { resetArrowsState, setCanvasNormRect } from "./arrows.js"
 import { CanvasBoardTracker, isCanvasCheckerboard, type CanvasTrackerResult } from "./canvasVision.js"
 import {
 	ChessPointReader,
@@ -130,7 +130,7 @@ export const getMoveCount = () => {
 	if (isChessPointPage()) {
 		const info = findActiveBoardInfo()
 		if (info?.kind === "canvas_notation") {
-			const cvRes = syncCanvasState(info.board, info.root)
+			const cvRes = syncCanvasState(info.board, info.root, info.layers)
 			if (cvRes) return cvRes.moveCount
 			return getCanvasNotationState(info.root, info.board)?.moveCount ?? 0
 		}
@@ -142,7 +142,7 @@ export const getMoveCount = () => {
 	if (generic > 0) return generic
 	const info = findActiveBoardInfo()
 	if (info?.kind === "canvas_notation") {
-		const cvRes = syncCanvasState(info.board, info.root)
+		const cvRes = syncCanvasState(info.board, info.root, info.layers)
 		if (cvRes) return cvRes.moveCount
 		return getCanvasNotationState(info.root, info.board)?.moveCount ?? 0
 	}
@@ -226,15 +226,24 @@ const extractPieceFromSquareEl = (sqEl: Element): string | null => {
 		if (cls) return cls
 	}
 
-	const candidates = sqEl.querySelectorAll("[class], svg, piece, div, span")
+	const uses = sqEl.querySelectorAll("use")
+	for (const u of Array.from(uses)) {
+		const href = u.getAttribute("href") ?? u.getAttribute("xlink:href") ?? ""
+		const parsedUse = parsePieceToken(href)
+		if (parsedUse) return parsedUse
+	}
+
+	const candidates = sqEl.querySelectorAll("[class], svg, piece, div, span, button")
 	for (const el of Array.from(candidates)) {
 		const cls = el.getAttribute("class") ?? ""
 		const parsed = parsePieceToken(cls)
 		if (parsed) return parsed
 		const aria = parsePieceToken(el.getAttribute("aria-label") ?? "")
 		if (aria) return aria
-		const title = parsePieceToken(el.getAttribute("data-testid") ?? "")
+		const title = parsePieceToken(el.getAttribute("data-testid") ?? el.getAttribute("title") ?? "")
 		if (title) return title
+		const dp = parsePieceToken(el.getAttribute("data-piece") ?? el.getAttribute("data-name") ?? "")
+		if (dp) return dp
 		const inlineStyle = el.getAttribute("style") ?? ""
 		if (inlineStyle.includes("url(")) {
 			const bgParsed = parsePieceToken(inlineStyle)
@@ -258,8 +267,8 @@ const extractPieceFromSquareEl = (sqEl: Element): string | null => {
 	}
 
 	const text = (sqEl.textContent ?? "").trim()
-	if (text.length === 1 && UNICODE_PIECE_MAP[text]) {
-		return UNICODE_PIECE_MAP[text]
+	for (const ch of text) {
+		if (UNICODE_PIECE_MAP[ch]) return UNICODE_PIECE_MAP[ch]
 	}
 
 	return null
@@ -433,12 +442,17 @@ let lastCanvasSyncCanvas: HTMLCanvasElement | null = null
 let lastCanvasSyncResult: CanvasTrackerResult | null = null
 let lastCanvasSourceLabel = "Idle"
 
+let lastCanvasSyncLayers: HTMLCanvasElement[] = []
+
 // Fast board-info cache: eliminates 5-8 full-DOM walks per 85ms tick!
+type DomGridCell = { el: Element; visRow: number; visCol: number }
 type ActiveBoardInfo =
 	| { kind: "chesscom"; board: HTMLElement; root: Document | ShadowRoot }
 	| { kind: "chessground"; board: HTMLElement; root: Document | ShadowRoot }
 	| { kind: "datasquare"; board: HTMLElement; squares: { el: Element; sq: string }[] }
-	| { kind: "canvas_notation"; board: HTMLCanvasElement; root: Document | ShadowRoot }
+	| { kind: "canvas_notation"; board: HTMLCanvasElement; root: Document | ShadowRoot; layers: HTMLCanvasElement[] }
+	| { kind: "dom_grid"; board: HTMLElement; root: Document | ShadowRoot; cells: DomGridCell[] }
+	| { kind: "timeline_board"; board: HTMLElement; root: Document | ShadowRoot }
 	| null
 let cachedBoardInfo: ActiveBoardInfo = null
 let cachedBoardInfoMs = 0
@@ -457,6 +471,8 @@ const getCpReader = (): ChessPointReader => {
 }
 
 export const markChessPointDirty = () => {
+	cachedBoardInfoMs = 0
+	lastCanvasSyncMs = 0
 	cpReader?.markDirty()
 }
 
@@ -471,7 +487,11 @@ export const setChessPointReadMode = (mode: ChessPointReadMode) => {
 	cachedBoardInfoMs = 0
 }
 
-export const isChessPointActive = (): boolean => isChessPointPage() || findActiveBoardInfo()?.kind === "canvas_notation"
+export const isChessPointActive = (): boolean => {
+	if (isChessPointPage()) return true
+	const info = findActiveBoardInfo()
+	return info?.kind === "canvas_notation" || info?.kind === "timeline_board"
+}
 
 export const getChessPointStatus = (): string => lastCanvasSourceLabel
 
@@ -481,34 +501,64 @@ export const setCanvasPerspectiveHint = (color: "White" | "Black") => {
 	lastCanvasGpuMs = 0
 }
 
-const pickBestSquareCanvas = (root: Document | ShadowRoot): { canvas: HTMLCanvasElement; root: Document | ShadowRoot; area: number } | null => {
-	let best: { canvas: HTMLCanvasElement; root: Document | ShadowRoot; area: number } | null = null
+const isFlutterCanvasEl = (el: Element, root: Document | ShadowRoot): boolean =>
+	!!el.closest("flt-canvas-container, flt-scene-host, flutter-view, flt-glass-pane") ||
+	(typeof ShadowRoot !== "undefined" &&
+		root instanceof ShadowRoot &&
+		!!root.host &&
+		/^(FLT-GLASS-PANE|FLUTTER-VIEW)$/i.test(root.host.tagName))
+
+const pickBestSquareCanvas = (
+	root: Document | ShadowRoot,
+): { canvas: HTMLCanvasElement; layers: HTMLCanvasElement[]; root: Document | ShadowRoot; area: number } | null => {
+	const items: { el: HTMLCanvasElement; rect: DOMRect; area: number; square: boolean }[] = []
+	const allowViewportCanvas = isChessPointPage()
 	for (const el of Array.from(root.querySelectorAll("canvas"))) {
+		if (el.closest("#cc-parent")) continue
 		const r = el.getBoundingClientRect()
 		if (r.width < 180 || r.height < 180) continue
 		const maxDim = Math.max(r.width, r.height)
-		if (Math.abs(r.width - r.height) > maxDim * 0.25) continue
-		const area = r.width * r.height
-		if (!best || area > best.area) {
-			best = { canvas: el as HTMLCanvasElement, root, area }
-		}
+		const isSquare = Math.abs(r.width - r.height) <= maxDim * 0.25
+		if (!isSquare && !allowViewportCanvas && !isFlutterCanvasEl(el, root)) continue
+		items.push({ el: el as HTMLCanvasElement, rect: r, area: r.width * r.height, square: isSquare })
 	}
-	return best
+	if (items.length === 0) return null
+	const pool = items.some((it) => it.square) ? items.filter((it) => it.square) : items
+	let best = pool[0]
+	for (let i = 1; i < pool.length; i++) {
+		if (pool[i].area > best.area) best = pool[i]
+	}
+	// Group stacked <canvas> layers sharing the same board bounding box (preserve paint order)
+	const br = best.rect
+	const layers = pool
+		.filter(
+			(it) =>
+				Math.abs(it.rect.left - br.left) < 12 &&
+				Math.abs(it.rect.top - br.top) < 12 &&
+				Math.abs(it.rect.width - br.width) < 14 &&
+				Math.abs(it.rect.height - br.height) < 14,
+		)
+		.map((it) => it.el)
+	const topCanvas = layers[layers.length - 1] ?? best.el
+	return { canvas: topCanvas, layers: layers.length > 0 ? layers : [best.el], root, area: best.area }
 }
 
-const findVisibleSquareCanvas = (): { canvas: HTMLCanvasElement; root: Document | ShadowRoot } | null => {
+const findVisibleSquareCanvas = (): {
+	canvas: HTMLCanvasElement
+	layers: HTMLCanvasElement[]
+	root: Document | ShadowRoot
+} | null => {
 	// Fast path: check main document first without running getAllRoots() (querySelectorAll("*"))!
 	const docBest = pickBestSquareCanvas(document)
-	if (docBest) return { canvas: docBest.canvas, root: docBest.root }
-	if (isChessPointPage()) return null
+	if (docBest) return { canvas: docBest.canvas, layers: docBest.layers, root: docBest.root }
 	const roots = getAllRoots()
-	let best: { canvas: HTMLCanvasElement; root: Document | ShadowRoot; area: number } | null = null
+	let best: { canvas: HTMLCanvasElement; layers: HTMLCanvasElement[]; root: Document | ShadowRoot; area: number } | null = null
 	for (const root of roots) {
 		if (root === document) continue
 		const cand = pickBestSquareCanvas(root)
 		if (cand && (!best || cand.area > best.area)) best = cand
 	}
-	return best ? { canvas: best.canvas, root: best.root } : null
+	return best ? { canvas: best.canvas, layers: best.layers, root: best.root } : null
 }
 
 const FIGURINE_ASCII: Record<string, string> = {
@@ -718,10 +768,18 @@ const getCanvasNotationState = (scopeRoot: Document | ShadowRoot, boardEl?: HTML
 	}
 }
 
-const syncCanvasState = (canvas: HTMLCanvasElement, root: Document | ShadowRoot): CanvasTrackerResult | null => {
+const syncCanvasState = (
+	canvas: HTMLCanvasElement,
+	root: Document | ShadowRoot,
+	layers?: HTMLCanvasElement[],
+): CanvasTrackerResult | null => {
 	const now = Date.now()
 	const mode = getChessPointMode()
 	const tracker = getCanvasTracker()
+	const activeLayers = layers && layers.length > 0 ? layers : lastCanvasSyncLayers
+
+	const isViewportCanvas = Math.abs(canvas.width - canvas.height) > Math.max(canvas.width, canvas.height) * 0.14
+	const needsCropLock = isViewportCanvas && tracker.getCropNormRect().rh >= 0.99
 
 	// Dedicated TIMELINE mode: zero GPU pixel readback per move, instant 0ms full-page Move Timeline reading!
 	if (mode === "timeline") {
@@ -736,9 +794,9 @@ const syncCanvasState = (canvas: HTMLCanvasElement, root: Document | ShadowRoot)
 				source: "canvas_timeline",
 				sig: `tl|${tl.moveCount}|${tl.fen}`,
 			}
-			// Refresh inner grid rect lazily once per canvas mount, without polling GPU every frame
-			if (lastCanvasSyncCanvas !== canvas) {
-				const snap = tracker.snapshotCanvas(canvas)
+			// Refresh inner grid rect once per canvas mount (or until rectangular viewport crop locks), without polling GPU every move
+			if (lastCanvasSyncCanvas !== canvas || (needsCropLock && now - lastCanvasGpuMs >= 450)) {
+				const snap = tracker.snapshotCanvas(canvas, activeLayers)
 				if (snap) {
 					const cvRes = tracker.syncFromPixels(snap.data, snap.w, snap.h, { fen: tl.fen, moveCount: tl.moveCount, turn: tl.turn }, false)
 					if (cvRes) {
@@ -751,6 +809,7 @@ const syncCanvasState = (canvas: HTMLCanvasElement, root: Document | ShadowRoot)
 			}
 			lastCanvasSourceLabel = `Timeline (${tl.moveCount})`
 			lastCanvasSyncCanvas = canvas
+			lastCanvasSyncLayers = activeLayers
 			lastCanvasSyncMs = now
 			lastCanvasSyncTlSig = tl.sig
 			lastCanvasSyncResult = res
@@ -760,7 +819,7 @@ const syncCanvasState = (canvas: HTMLCanvasElement, root: Document | ShadowRoot)
 		return lastCanvasSyncResult
 	}
 
-	// Read cached Move Timeline first (O(1) textContent check on unchanged frames — zero GPU work!).
+	// Read cached Move Timeline first (O(1) signature check on unchanged frames — zero GPU work!).
 	const tl = mode === "canvas" ? null : getCpReader().read(root, canvas, false)
 	const hint = tl ? { fen: tl.fen, moveCount: tl.moveCount, turn: tl.turn } : null
 
@@ -769,7 +828,10 @@ const syncCanvasState = (canvas: HTMLCanvasElement, root: Document | ShadowRoot)
 	if (mode === "auto" && tl) {
 		const tlChanged = tl.sig !== lastCanvasSyncTlSig
 		const canvasChanged = lastCanvasSyncCanvas !== canvas
-		const needGpuVerify = canvasChanged || (!tlChanged && now - lastCanvasGpuMs >= 900)
+		const needGpuVerify =
+			canvasChanged ||
+			(needsCropLock && now - lastCanvasGpuMs >= 350) ||
+			(!tlChanged && now - lastCanvasGpuMs >= 900)
 
 		if (!needGpuVerify) {
 			if (tlChanged || !lastCanvasSyncResult) {
@@ -784,6 +846,7 @@ const syncCanvasState = (canvas: HTMLCanvasElement, root: Document | ShadowRoot)
 				}
 				lastCanvasSourceLabel = `Timeline (${tl.moveCount})`
 				lastCanvasSyncCanvas = canvas
+				lastCanvasSyncLayers = activeLayers
 				lastCanvasSyncMs = now
 				lastCanvasSyncTlSig = tl.sig
 				lastCanvasSyncResult = fastRes
@@ -794,8 +857,8 @@ const syncCanvasState = (canvas: HTMLCanvasElement, root: Document | ShadowRoot)
 
 		// Calm background GPU verification (at most ~1.1x/sec while Move Timeline drives moves instantly)
 		lastCanvasGpuMs = now
-		const cvRes = tracker.syncFromCanvas(canvas, hint)
-		if (cvRes) {
+		const cvRes = tracker.syncFromCanvas(canvas, hint, activeLayers)
+		if (cvRes && !(cvRes.source === "canvas_reconstruct" && tl.moveCount > 0)) {
 			if (cvRes.moveCount === 0 && cvRes.source === "canvas_track" && tl.moveCount > 2) {
 				getCpReader().reset()
 			}
@@ -807,6 +870,7 @@ const syncCanvasState = (canvas: HTMLCanvasElement, root: Document | ShadowRoot)
 						? `Canvas scan (${cvRes.moveCount})`
 						: `Canvas track (${cvRes.moveCount})`
 			lastCanvasSyncCanvas = canvas
+			lastCanvasSyncLayers = activeLayers
 			lastCanvasSyncMs = now
 			lastCanvasSyncTlSig = tl.sig
 			lastCanvasSyncResult = cvRes
@@ -824,6 +888,7 @@ const syncCanvasState = (canvas: HTMLCanvasElement, root: Document | ShadowRoot)
 		}
 		lastCanvasSourceLabel = `Timeline (${tl.moveCount})`
 		lastCanvasSyncCanvas = canvas
+		lastCanvasSyncLayers = activeLayers
 		lastCanvasSyncMs = now
 		lastCanvasSyncTlSig = tl.sig
 		lastCanvasSyncResult = fallback
@@ -831,17 +896,18 @@ const syncCanvasState = (canvas: HTMLCanvasElement, root: Document | ShadowRoot)
 	}
 
 	// Pure canvas tracking (no Move Timeline found or user explicitly selected "Canvas")
-	if (lastCanvasSyncCanvas === canvas && lastCanvasSyncResult && now - lastCanvasSyncMs < 180) {
+	if (lastCanvasSyncCanvas === canvas && lastCanvasSyncResult && now - lastCanvasSyncMs < 45) {
 		return lastCanvasSyncResult
 	}
 
 	lastCanvasGpuMs = now
-	const res = tracker.syncFromCanvas(canvas, null)
+	const res = tracker.syncFromCanvas(canvas, null, activeLayers)
 	if (res) {
 		setCanvasNormRect(res.normRect)
 		lastCanvasSourceLabel =
 			res.source === "canvas_reconstruct" ? `Canvas scan (${res.moveCount})` : `Canvas track (${res.moveCount})`
 		lastCanvasSyncCanvas = canvas
+		lastCanvasSyncLayers = activeLayers
 		lastCanvasSyncMs = now
 		lastCanvasSyncResult = res
 		return res
@@ -849,10 +915,10 @@ const syncCanvasState = (canvas: HTMLCanvasElement, root: Document | ShadowRoot)
 	return lastCanvasSyncResult
 }
 
-const isChessCanvasBoard = (canvas: HTMLCanvasElement, root: Document | ShadowRoot): boolean => {
+const isChessCanvasBoard = (canvas: HTMLCanvasElement, root: Document | ShadowRoot, layers?: HTMLCanvasElement[]): boolean => {
 	if (isChessPointPage()) return true
 	if (getCpReader().read(root, canvas, false) !== null) return true
-	const snap = getCanvasTracker().snapshotCanvas(canvas)
+	const snap = getCanvasTracker().snapshotCanvas(canvas, layers)
 	if (!snap) return false
 	return isCanvasCheckerboard(snap.data, snap.w, snap.h)
 }
@@ -970,24 +1036,149 @@ const detectCanvasPerspective = (canvas: HTMLCanvasElement, chess: Chess): "Whit
 	}
 }
 
-const findActiveBoardInfo = (): ActiveBoardInfo => {
-	const now = Date.now()
-	const cacheTtl = cachedBoardInfo?.kind === "canvas_notation" || isChessPointPage() ? 1200 : 280
-	if (cachedBoardInfo && cachedBoardInfo.board.isConnected && now - cachedBoardInfoMs < cacheTtl) {
-		return cachedBoardInfo
+/**
+ * Universal 8x8 HTML grid & SVG board detector for React/Tailwind sites (e.g. ChessPoint)
+ * that render 64 <div>/<button> square cells or an <svg> board without `data-square` attrs.
+ */
+const findVisualGridOrSvgBoard = (
+	roots: (Document | ShadowRoot)[],
+):
+	| { kind: "dom_grid"; board: HTMLElement; root: Document | ShadowRoot; cells: DomGridCell[]; area: number }
+	| { kind: "timeline_board"; board: HTMLElement; root: Document | ShadowRoot; area: number }
+	| null => {
+	let bestGrid: { board: HTMLElement; root: Document | ShadowRoot; cells: DomGridCell[]; area: number } | null = null
+	let bestSvg: { board: HTMLElement; root: Document | ShadowRoot; area: number } | null = null
+
+	const map64Cells = (containerRect: DOMRect, rawCells: Element[]): DomGridCell[] | null => {
+		const cellW = containerRect.width / 8
+		const cellH = containerRect.height / 8
+		const valid: { el: Element; cx: number; cy: number }[] = []
+		for (const el of rawCells) {
+			if (el.id === "cc-parent" || el.tagName.toUpperCase() === "SVG") continue
+			const er = el.getBoundingClientRect()
+			if (er.width < cellW * 0.55 || er.width > cellW * 1.45) continue
+			if (er.height < cellH * 0.55 || er.height > cellH * 1.45) continue
+			valid.push({ el, cx: er.left + er.width / 2, cy: er.top + er.height / 2 })
+		}
+		if (valid.length !== 64) return null
+		// Sort by visual row (top to bottom) then visual col (left to right)
+		valid.sort((a, b) => {
+			if (Math.abs(a.cy - b.cy) > cellH * 0.4) return a.cy - b.cy
+			return a.cx - b.cx
+		})
+		const cells: DomGridCell[] = []
+		for (let i = 0; i < 64; i++) {
+			cells.push({ el: valid[i].el, visRow: Math.floor(i / 8), visCol: i % 8 })
+		}
+		return cells
 	}
 
-	// Fast path for ChessPoint: query <canvas> directly without ever calling querySelectorAll("*")!
-	if (isChessPointPage()) {
-		const cv = pickBestSquareCanvas(document)
+	for (const root of roots) {
+		for (const el of Array.from(root.querySelectorAll("div, section, main, [role='grid'], [role='region']"))) {
+			if (!(el instanceof HTMLElement) || el.id === "cc-parent" || el.closest("#cc-parent")) continue
+			const childCount = el.children.length
+			if (childCount < 8 || childCount > 72) continue
+			const r = el.getBoundingClientRect()
+			if (r.width < 180 || r.height < 180) continue
+			const maxDim = Math.max(r.width, r.height)
+			if (Math.abs(r.width - r.height) > maxDim * 0.24) continue
+
+			let cells: DomGridCell[] | null = null
+			if (childCount >= 64) {
+				cells = map64Cells(r, Array.from(el.children))
+			} else if (childCount <= 12) {
+				const rowCandidates = Array.from(el.children).filter((rowEl) => {
+					const rr = rowEl.getBoundingClientRect()
+					return rr.width >= r.width * 0.7 && rr.height >= r.height / 14 && rowEl.children.length >= 8
+				})
+				if (rowCandidates.length === 8) {
+					const flatCells: Element[] = []
+					for (const rc of rowCandidates) flatCells.push(...Array.from(rc.children))
+					cells = map64Cells(r, flatCells)
+				}
+			}
+
+			if (cells) {
+				const area = r.width * r.height
+				// Prefer tightest innermost 8x8 square grid if same size, else largest valid board
+				if (!bestGrid || area > bestGrid.area * 1.05) {
+					bestGrid = { board: el, root, cells, area }
+				}
+			}
+		}
+
+		if (!bestGrid) {
+			for (const svg of Array.from(root.querySelectorAll("svg"))) {
+				if (svg.closest("#cc-parent")) continue
+				const r = svg.getBoundingClientRect()
+				if (r.width < 180 || r.height < 180) continue
+				const maxDim = Math.max(r.width, r.height)
+				if (Math.abs(r.width - r.height) > maxDim * 0.22) continue
+				const rectCount = svg.querySelectorAll("rect").length
+				if (rectCount < 64) continue
+				const area = r.width * r.height
+				if (!bestSvg || area > bestSvg.area) {
+					bestSvg = { board: svg as unknown as HTMLElement, root, area }
+				}
+			}
+		}
+	}
+
+	if (bestGrid) return { kind: "dom_grid", ...bestGrid }
+	if (bestSvg) return { kind: "timeline_board", ...bestSvg }
+	return null
+}
+
+/**
+ * Last-resort square board box detector for ChessPoint pages where the board uses
+ * nested/obfuscated components but a readable square box sits above Move Timeline / Resign.
+ */
+const findChessPointFallbackBoard = (
+	roots: (Document | ShadowRoot)[],
+): { board: HTMLElement; root: Document | ShadowRoot } | null => {
+	let best: { board: HTMLElement; root: Document | ShadowRoot; area: number; score: number } | null = null
+	for (const root of roots) {
+		for (const el of Array.from(root.querySelectorAll("div, section, canvas, svg"))) {
+			if (!(el instanceof HTMLElement) || el.id === "cc-parent" || el.closest("#cc-parent")) continue
+			if (el.tagName === "BODY" || el.tagName === "HTML") continue
+			const r = el.getBoundingClientRect()
+			if (r.width < 200 || r.height < 200 || r.width > window.innerWidth * 1.02) continue
+			const maxDim = Math.max(r.width, r.height)
+			if (Math.abs(r.width - r.height) > maxDim * 0.16) continue
+			// Exclude outer page containers that also wrap the Move Timeline or Resign cards
+			const txt = (el.textContent ?? "").slice(0, 600)
+			if (/move\s*(?:timeline|history)/i.test(txt) || /\bresign\b/i.test(txt)) continue
+			const richChildren = el.querySelectorAll("svg, img, canvas, div").length
+			if (richChildren < 8) continue
+			const area = r.width * r.height
+			const score = Math.min(richChildren, 128) * 100 - area * 0.001
+			if (!best || score > best.score) {
+				best = { board: el, root, area, score }
+			}
+		}
+	}
+	return best ? { board: best.board, root: best.root } : null
+}
+
+const findActiveBoardInfo = (): ActiveBoardInfo => {
+	const now = Date.now()
+	if (cachedBoardInfo && cachedBoardInfo.board.isConnected) {
+		const cacheTtl = cachedBoardInfo.kind === "canvas_notation" || isChessPointPage() ? 1200 : 280
+		if (now - cachedBoardInfoMs < cacheTtl) {
+			return cachedBoardInfo
+		}
+	}
+
+	// Fast path on ChessPoint when a <canvas> board sits in document OR Flutter flt-glass-pane shadowRoot (avoids querySelectorAll('*'))
+	const isCp = isChessPointPage()
+	if (isCp) {
+		const flutterHost = document.querySelector("flt-glass-pane, flutter-view")?.shadowRoot ?? null
+		const cv = pickBestSquareCanvas(document) ?? (flutterHost ? pickBestSquareCanvas(flutterHost) : null)
 		if (cv) {
-			cachedBoardInfo = { kind: "canvas_notation", board: cv.canvas, root: cv.root }
+			cachedBoardInfo = { kind: "canvas_notation", board: cv.canvas, root: cv.root, layers: cv.layers }
 			cachedBoardInfoMs = now
 			return cachedBoardInfo
 		}
-		cachedBoardInfo = null
-		cachedBoardInfoMs = now
-		return null
 	}
 
 	const roots = getAllRoots()
@@ -1002,13 +1193,15 @@ const findActiveBoardInfo = (): ActiveBoardInfo => {
 			return cachedBoardInfo
 		}
 	}
-	// Fallback if board is briefly zero-sized while mounting
-	for (const root of roots) {
-		const fallback = root.querySelector("wc-chess-board, chess-board") as HTMLElement | null
-		if (fallback) {
-			cachedBoardInfo = { kind: "chesscom", board: fallback, root }
-			cachedBoardInfoMs = now
-			return cachedBoardInfo
+	if (!isCp) {
+		// Fallback if board is briefly zero-sized while mounting
+		for (const root of roots) {
+			const fallback = root.querySelector("wc-chess-board, chess-board") as HTMLElement | null
+			if (fallback) {
+				cachedBoardInfo = { kind: "chesscom", board: fallback, root }
+				cachedBoardInfoMs = now
+				return cachedBoardInfo
+			}
 		}
 	}
 
@@ -1028,11 +1221,11 @@ const findActiveBoardInfo = (): ActiveBoardInfo => {
 		return cachedBoardInfo
 	}
 
-	// 3. Dedicated ChessPoint canvas+timeline reader (prioritized cleanly on chesspoint.org!)
-	if (isChessPointPage()) {
+	// 3. Dedicated ChessPoint / nested <canvas> across shadow DOM & iframes
+	if (isCp) {
 		const cv = findVisibleSquareCanvas()
 		if (cv) {
-			cachedBoardInfo = { kind: "canvas_notation", board: cv.canvas, root: cv.root }
+			cachedBoardInfo = { kind: "canvas_notation", board: cv.canvas, root: cv.root, layers: cv.layers }
 			cachedBoardInfoMs = now
 			return cachedBoardInfo
 		}
@@ -1046,12 +1239,34 @@ const findActiveBoardInfo = (): ActiveBoardInfo => {
 		return cachedBoardInfo
 	}
 
-	// 5. Generic Canvas chessboard (with or without visible Move Timeline)
-	const cv = findVisibleSquareCanvas()
-	if (cv && isChessCanvasBoard(cv.canvas, cv.root)) {
-		cachedBoardInfo = { kind: "canvas_notation", board: cv.canvas, root: cv.root }
+	// 5. 8x8 HTML <div>/<button> grid or <svg> board (common on modern React / Tailwind chess UIs incl. ChessPoint)
+	const visual = findVisualGridOrSvgBoard(roots)
+	if (visual) {
+		if (visual.kind === "dom_grid") {
+			cachedBoardInfo = { kind: "dom_grid", board: visual.board, root: visual.root, cells: visual.cells }
+		} else {
+			cachedBoardInfo = { kind: "timeline_board", board: visual.board, root: visual.root }
+		}
 		cachedBoardInfoMs = now
 		return cachedBoardInfo
+	}
+
+	// 6. Generic Canvas chessboard (with or without visible Move Timeline)
+	const cv = findVisibleSquareCanvas()
+	if (cv && isChessCanvasBoard(cv.canvas, cv.root, cv.layers)) {
+		cachedBoardInfo = { kind: "canvas_notation", board: cv.canvas, root: cv.root, layers: cv.layers }
+		cachedBoardInfoMs = now
+		return cachedBoardInfo
+	}
+
+	// 7. ChessPoint Move Timeline + visual square container fallback (never fails to attach arrows on ChessPoint!)
+	if (isCp) {
+		const cpBox = findChessPointFallbackBoard(roots)
+		if (cpBox) {
+			cachedBoardInfo = { kind: "timeline_board", board: cpBox.board, root: cpBox.root }
+			cachedBoardInfoMs = now
+			return cachedBoardInfo
+		}
 	}
 
 	cachedBoardInfo = null
@@ -1139,9 +1354,10 @@ export const detectBottomPerspective = (): "White" | "Black" | null => {
 	}
 
 	if (info.kind === "canvas_notation") {
-		const cvRes = syncCanvasState(info.board, info.root)
+		const cvRes = syncCanvasState(info.board, info.root, info.layers)
 		if (cvRes) return cvRes.perspective
-		const st = getCanvasNotationState(info.root)
+		const st = getCanvasNotationState(info.root, info.board)
+		if (st?.perspective) return st.perspective
 		if (st) {
 			const ch = new Chess()
 			try {
@@ -1150,6 +1366,39 @@ export const detectBottomPerspective = (): "White" | "Black" | null => {
 			} catch {
 				return null
 			}
+		}
+		return null
+	}
+
+	if (info.kind === "timeline_board") {
+		const domP = getCpReader().getCachedPerspective(info.root, info.board)
+		if (domP) return domP
+		const tl = getCpReader().read(info.root, info.board, false)
+		return tl?.perspective ?? null
+	}
+
+	if (info.kind === "dom_grid") {
+		const domP = getCpReader().getCachedPerspective(info.root, info.board)
+		if (domP) return domP
+		let wRowSum = 0
+		let wCnt = 0
+		let bRowSum = 0
+		let bCnt = 0
+		for (const cell of info.cells) {
+			const pc = extractPieceFromSquareEl(cell.el)
+			if (!pc) continue
+			if (pc[0] === "w") {
+				wRowSum += cell.visRow
+				wCnt++
+			} else {
+				bRowSum += cell.visRow
+				bCnt++
+			}
+		}
+		if (wCnt >= 2 && bCnt >= 2) {
+			const diff = wRowSum / wCnt - bRowSum / bCnt
+			if (diff >= 1.0) return "White"
+			if (diff <= -1.0) return "Black"
 		}
 		return null
 	}
@@ -1237,9 +1486,52 @@ const getDataSquarePieceMap = (squares: { el: Element; sq: string }[]): Record<s
 	return map
 }
 
+const getDomGridPieceMap = (
+	board: HTMLElement,
+	root: Document | ShadowRoot,
+	cells: DomGridCell[],
+): Record<string, string> => {
+	const tokens: { visRow: number; visCol: number; pc: string }[] = []
+	let wRowSum = 0
+	let wCnt = 0
+	let bRowSum = 0
+	let bCnt = 0
+	for (const cell of cells) {
+		const pc = extractPieceFromSquareEl(cell.el)
+		if (!pc) continue
+		tokens.push({ visRow: cell.visRow, visCol: cell.visCol, pc })
+		if (pc[0] === "w") {
+			wRowSum += cell.visRow
+			wCnt++
+		} else {
+			bRowSum += cell.visRow
+			bCnt++
+		}
+	}
+	if (tokens.length < 2) return {}
+	let persp = getCpReader().getCachedPerspective(root, board)
+	if (!persp && wCnt >= 2 && bCnt >= 2) {
+		const diff = wRowSum / wCnt - bRowSum / bCnt
+		if (diff >= 1.0) persp = "White"
+		else if (diff <= -1.0) persp = "Black"
+	}
+	const uiPersp =
+		typeof document !== "undefined" && document.getElementById("cc-current-color")?.innerText === "Black"
+			? "Black"
+			: "White"
+	const whiteBottom = (persp ?? uiPersp) === "White"
+	const map: Record<string, string> = {}
+	for (const t of tokens) {
+		const file = whiteBottom ? t.visCol + 1 : 8 - t.visCol
+		const rank = whiteBottom ? 8 - t.visRow : t.visRow + 1
+		map[`${file}${rank}`] = t.pc
+	}
+	return map
+}
+
 const getPieceMap = (): Record<string, string> => {
 	const info = findActiveBoardInfo()
-	if (info?.kind === "canvas_notation") return {}
+	if (info?.kind === "canvas_notation" || info?.kind === "timeline_board") return {}
 	if (info?.kind === "chesscom") {
 		const map = getChessComPieceMap(info.board)
 		if (Object.keys(map).length > 0) return map
@@ -1250,6 +1542,9 @@ const getPieceMap = (): Record<string, string> => {
 	}
 	if (info?.kind === "datasquare") {
 		return getDataSquarePieceMap(info.squares)
+	}
+	if (info?.kind === "dom_grid") {
+		return getDomGridPieceMap(info.board, info.root, info.cells)
 	}
 	if (isChessPointPage()) return {}
 	// Ultimate fallback: scan document for Chess.com .piece classes
@@ -1335,14 +1630,33 @@ const inferCastlingFlags = (pieceMap: Record<string, string>): string => {
 export const getBoardKey = (): string => {
 	const info = findActiveBoardInfo()
 	if (info?.kind === "canvas_notation") {
-		const cvRes = syncCanvasState(info.board, info.root)
+		const cvRes = syncCanvasState(info.board, info.root, info.layers)
 		if (cvRes) return cvRes.sig
-		const st = getCanvasNotationState(info.root)
+		const st = getCanvasNotationState(info.root, info.board)
 		return st ? `canvas|${st.moveCount}|${st.fen}` : ""
+	}
+	if (info?.kind === "timeline_board") {
+		const tl = getCpReader().read(info.root, info.board, false)
+		if (tl) {
+			lastCanvasSourceLabel = `Timeline (${tl.moveCount})`
+			return `cp|${tl.moveCount}|${tl.fen}`
+		}
+		lastCanvasSourceLabel = "Timeline (waiting)"
+		return ""
 	}
 	const pieceMap = getPieceMap()
 	const keys = Object.keys(pieceMap).sort()
-	if (keys.length === 0) return ""
+	if (keys.length === 0) {
+		if (isChessPointPage()) {
+			const tl = getCpReader().read(info && "root" in info ? info.root : document, info?.board ?? null, false)
+			if (tl) {
+				lastCanvasSourceLabel = `Timeline (${tl.moveCount})`
+				return `cp|${tl.moveCount}|${tl.fen}`
+			}
+			lastCanvasSourceLabel = "Timeline (waiting)"
+		}
+		return ""
+	}
 	const placement = keys.map((k) => `${k}:${pieceMap[k]}`).join(",")
 	const turn = inferTurnFromHighlights(pieceMap) ?? (getMoveCount() % 2 === 0 ? "w" : "b")
 	return `${turn}|${getMoveCount()}|${placement}`
@@ -1398,15 +1712,18 @@ export const getChess = (forcedGamemode: string | null = null) => {
 
 	const activeInfo = findActiveBoardInfo()
 	if (activeInfo?.kind === "canvas_notation") {
-		const cvRes = syncCanvasState(activeInfo.board, activeInfo.root)
+		const cvRes = syncCanvasState(activeInfo.board, activeInfo.root, activeInfo.layers)
 		if (cvRes) return cvRes.chess
 		const st = getCanvasNotationState(activeInfo.root, activeInfo.board)
 		if (st?.chess) return st.chess
 	}
-	// Dedicated ChessPoint full-page fallback: even if the <canvas> is briefly unmounted/resizing,
-	// keep reading Move Timeline smoothly with zero stalling!
-	if (isChessPointPage()) {
-		const tl = getCpReader().read(document, null, false)
+	// Dedicated ChessPoint full-page reader: works cleanly across canvas, 8x8 HTML grid, SVG, or timeline_board!
+	if (isChessPointPage() || activeInfo?.kind === "timeline_board") {
+		const tl = getCpReader().read(
+			activeInfo && "root" in activeInfo ? activeInfo.root : document,
+			activeInfo?.board ?? null,
+			false,
+		)
 		if (tl?.chess) {
 			lastCanvasSourceLabel = `Timeline (${tl.moveCount})`
 			return tl.chess
@@ -1455,7 +1772,24 @@ export const getChess = (forcedGamemode: string | null = null) => {
 	}
 }
 
-const win = window as unknown as { __ccInitialized?: boolean }
+const win = window as unknown as {
+	__ccInitialized?: boolean
+	__ccOnRouteChange?: () => void
+}
+win.__ccOnRouteChange = () => {
+	cachedBoardInfo = null
+	cachedBoardInfoMs = 0
+	lastCanvasSyncMs = 0
+	lastCanvasGpuMs = 0
+	lastCanvasSyncTlSig = ""
+	lastCanvasSyncCanvas = null
+	lastCanvasSyncLayers = []
+	lastCanvasSyncResult = null
+	lastCanvasSourceLabel = "Idle"
+	resetArrowsState()
+	canvasTracker?.resetSession()
+	cpReader?.reset()
+}
 if (!win.__ccInitialized) {
 	win.__ccInitialized = true
 	console.log(

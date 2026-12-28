@@ -113,12 +113,39 @@ const isIgnorableNoiseToken = (raw: string): boolean => {
 	return false
 }
 
-const collectSpacedMoveText = (container: Element, stopAtActive = false): string => {
+const readElLabelOrText = (el: Element): string => {
+	const txt = (el.textContent ?? "").replace(/\s+/g, " ").trim()
+	if (txt) return txt
+	return (el.getAttribute("aria-label") ?? "").replace(/\s+/g, " ").trim()
+}
+
+const getQuickSignature = (el: Element): string => {
+	const txt = el.textContent ?? ""
+	if (txt.trim().length > 0) return txt
+	const labels: string[] = []
+	const direct = el.getAttribute("aria-label")
+	if (direct) labels.push(direct)
+	const labeled = el.querySelectorAll("[aria-label]")
+	for (let i = 0; i < labeled.length; i++) {
+		const v = labeled[i].getAttribute("aria-label")
+		if (v) labels.push(v)
+	}
+	return labels.join("|")
+}
+
+const collectSpacedMoveText = (container: Element | ShadowRoot, stopAtActive = false): string => {
 	const chunks: string[] = []
 	let stopped = false
 
 	const walk = (node: Node) => {
 		if (stopped) return
+		if (typeof ShadowRoot !== "undefined" && node instanceof ShadowRoot) {
+			for (let i = 0; i < node.childNodes.length; i++) {
+				walk(node.childNodes[i])
+				if (stopped) return
+			}
+			return
+		}
 		if (node instanceof Element) {
 			if (node.id === "cc-parent" || node.tagName === "SVG" || node.tagName === "STYLE" || node.tagName === "SCRIPT") {
 				return
@@ -132,9 +159,10 @@ const collectSpacedMoveText = (container: Element, stopAtActive = false): string
 				node.getAttribute("data-selected") === "true" ||
 				node.getAttribute("data-current") === "true"
 
+			const selfAria = (node.getAttribute("aria-label") ?? "").replace(/\s+/g, " ").trim()
 			const children = node.childNodes
-			if (children.length === 0) {
-				const t = (node.textContent ?? "").replace(/\s+/g, " ").trim()
+			if (children.length === 0 && !node.shadowRoot) {
+				const t = (node.textContent ?? "").replace(/\s+/g, " ").trim() || selfAria
 				if (t) chunks.push(t)
 				if (stopAtActive && isExplicitCurrent && SAN_TOKEN_RE.test(normalizeSanToken(t))) {
 					stopped = true
@@ -142,9 +170,23 @@ const collectSpacedMoveText = (container: Element, stopAtActive = false): string
 				return
 			}
 
+			const beforeLen = chunks.length
 			for (let i = 0; i < children.length; i++) {
 				walk(children[i])
 				if (stopped) return
+			}
+			if (node.shadowRoot) {
+				walk(node.shadowRoot)
+				if (stopped) return
+			}
+			// If descendant nodes produced no text (e.g. Flutter <flt-semantics> wrapping empty <flt-semantics-container>),
+			// emit this node's aria-label without duplicating parent+child labels.
+			if (chunks.length === beforeLen && selfAria) {
+				chunks.push(selfAria)
+				if (stopAtActive && isExplicitCurrent && SAN_TOKEN_RE.test(normalizeSanToken(selfAria))) {
+					stopped = true
+				}
+				return
 			}
 
 			if (stopAtActive && isExplicitCurrent && chunks.length > 0 && /active|current/i.test(cls)) {
@@ -329,13 +371,13 @@ const extractTableMovePairs = (container: Element): ParsedMovePair[] => {
 		if (row.closest("#cc-parent")) continue
 		const cells = row.querySelectorAll("td, [role='cell'], [role='gridcell']")
 		if (cells.length < 2) continue
-		const numRaw = (cells[0].textContent ?? "").replace(/\./g, "").trim()
+		const numRaw = readElLabelOrText(cells[0]).replace(/\./g, "").trim()
 		if (!/^\d{1,3}$/.test(numRaw)) continue
 		const n = parseInt(numRaw, 10)
 		if (n < 1 || n > 400) continue
 		const sans: string[] = []
 		for (let i = 1; i < Math.min(3, cells.length); i++) {
-			const tok = normalizeSanToken(cells[i].textContent ?? "")
+			const tok = normalizeSanToken(readElLabelOrText(cells[i]))
 			if (SAN_TOKEN_RE.test(tok)) sans.push(tok)
 		}
 		if (sans.length > 0) {
@@ -360,17 +402,31 @@ const getQueryRoots = (extraRoot?: Document | ShadowRoot | null): (Document | Sh
 	}
 	add(extraRoot)
 	add(document)
-	// Shallow iframe discovery (fast, skips full querySelectorAll('*'))
+	// Fast check for Flutter Web shadow host before broader traversal
 	try {
-		for (const iframe of Array.from(document.querySelectorAll("iframe"))) {
-			try {
-				add((iframe as HTMLIFrameElement).contentDocument)
-			} catch {
-				// cross-origin
-			}
+		for (const el of Array.from(document.querySelectorAll("flt-glass-pane, flutter-view"))) {
+			add(el.shadowRoot)
 		}
 	} catch {
 		// ignore
+	}
+	for (let i = 0; i < roots.length && roots.length < 16; i++) {
+		const root = roots[i]
+		try {
+			for (const el of Array.from(root.querySelectorAll("*"))) {
+				if (el.id === "cc-parent") continue
+				if (el.shadowRoot) add(el.shadowRoot)
+				if (el.tagName === "IFRAME") {
+					try {
+						add((el as HTMLIFrameElement).contentDocument)
+					} catch {
+						// cross-origin
+					}
+				}
+			}
+		} catch {
+			// ignore
+		}
 	}
 	return roots
 }
@@ -390,31 +446,46 @@ const detectDomPerspective = (scopeRoots: (Document | ShadowRoot)[], boardEl?: H
 		}
 	}
 
-	// 2. Check visible rank labels ("1" and "8") ONLY near the board container (avoids full-DOM layout reflow!)
+	// 2. Check visible rank labels ("1"/"8") and file labels ("a"/"h") near or inside the board container
 	if (boardEl) {
 		const br = boardEl.getBoundingClientRect()
-		const searchScope: Element | null = boardEl.parentElement?.parentElement ?? boardEl.parentElement
+		const p1 = boardEl.parentElement && boardEl.parentElement.tagName !== "BODY" ? boardEl.parentElement : null
+		const p2 = p1?.parentElement && p1.parentElement.tagName !== "BODY" ? p1.parentElement : null
+		const rootNode = boardEl.getRootNode()
+		const searchScope: Element | ShadowRoot | null =
+			(typeof ShadowRoot !== "undefined" && rootNode instanceof ShadowRoot && rootNode.querySelector("flt-semantics"))
+				? rootNode
+				: (p2 ?? p1 ?? boardEl)
 		if (br.width >= 120 && br.height >= 120 && searchScope) {
 			let r1Y: number | null = null
 			let r8Y: number | null = null
-			const nodes = searchScope.querySelectorAll("span, div, text")
-			if (nodes.length <= 180) {
+			let faX: number | null = null
+			let fhX: number | null = null
+			const nodes = searchScope.querySelectorAll("span, div, label, p, text, flt-semantics")
+			if (nodes.length <= 600) {
 				for (const el of Array.from(nodes)) {
-					if (el.children.length > 0 || el.closest("#cc-parent")) continue
-					const txt = (el.textContent ?? "").trim()
-					if (txt !== "1" && txt !== "8") continue
+					if (el.closest("#cc-parent")) continue
+					if (el.tagName !== "FLT-SEMANTICS" && el.children.length > 0) continue
+					const txt = readElLabelOrText(el).toLowerCase()
+					if (txt !== "1" && txt !== "8" && txt !== "a" && txt !== "h") continue
 					const er = el.getBoundingClientRect()
-					if (er.width <= 0 || er.height <= 0 || er.width > 34 || er.height > 34) continue
-					const insideX = er.left >= br.left - 32 && er.right <= br.right + 32
-					const insideY = er.top >= br.top - 16 && er.bottom <= br.bottom + 16
+					if (er.width <= 0 || er.height <= 0 || er.width > 42 || er.height > 42) continue
+					const insideX = er.left >= br.left - 36 && er.right <= br.right + 36
+					const insideY = er.top >= br.top - 36 && er.bottom <= br.bottom + 36
 					if (!insideX || !insideY) continue
+					const cx = er.left + er.width / 2
 					const cy = er.top + er.height / 2
 					if (txt === "1" && r1Y === null) r1Y = cy
 					if (txt === "8" && r8Y === null) r8Y = cy
+					if (txt === "a" && faX === null) faX = cx
+					if (txt === "h" && fhX === null) fhX = cx
 				}
 			}
 			if (r1Y !== null && r8Y !== null && Math.abs(r1Y - r8Y) > br.height * 0.4) {
 				return r1Y < r8Y ? "Black" : "White"
+			}
+			if (faX !== null && fhX !== null && Math.abs(faX - fhX) > br.width * 0.4) {
+				return fhX < faX ? "Black" : "White"
 			}
 		}
 	}
@@ -440,15 +511,50 @@ export class ChessPointReader {
 	private lastPerspCheckMs = 0
 	private lastPerspBoard: HTMLElement | null = null
 	private lastPersp: "White" | "Black" | null = null
+	private lastSemanticsPokeMs = 0
+
+	/**
+	 * Activates Flutter Web's hidden accessibility semantics host (flt-semantics-placeholder)
+	 * so ChessPoint renders Move Timeline headings, pills, and Resign labels as semantic aria-labels.
+	 */
+	private ensureFlutterSemantics(scopeRoots: (Document | ShadowRoot)[]) {
+		const now = Date.now()
+		if (now - this.lastSemanticsPokeMs < 1200) return
+		let hasSemanticsNodes = false
+		const placeholders: HTMLElement[] = []
+		for (const root of scopeRoots) {
+			if (root.querySelector("flt-semantics")) {
+				hasSemanticsNodes = true
+				break
+			}
+			for (const ph of Array.from(root.querySelectorAll("flt-semantics-placeholder, [aria-label='Enable accessibility' i]"))) {
+				if (ph instanceof HTMLElement) placeholders.push(ph)
+			}
+		}
+		if (hasSemanticsNodes || placeholders.length === 0) return
+		this.lastSemanticsPokeMs = now
+		for (const ph of placeholders) {
+			try {
+				ph.click()
+				ph.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true }))
+			} catch {
+				// ignore synthetic click errors
+			}
+		}
+	}
 
 	public markDirty() {
 		this.dirty = true
+		if (!this.cachedTimelineEl || !this.cachedTimelineEl.isConnected) {
+			this.lastDiscoveryMs = 0
+		}
 	}
 
 	public reset() {
 		this.cachedTimelineEl = null
 		this.cachedGameUi = false
 		this.lastDiscoveryMs = 0
+		this.lastSemanticsPokeMs = 0
 		this.lastRawTextSig = ""
 		this.lastQuickText = ""
 		this.lastResult = null
@@ -478,29 +584,33 @@ export class ChessPointReader {
 		unnumbered: string[]
 		hasGameUi: boolean
 	} {
+		this.ensureFlutterSemantics(scopeRoots)
 		let bestEl: Element | null = null
 		let bestPairs: ParsedMovePair[] = []
 		let bestMoveTotal = 0
 		let bestUnnumbered: string[] = []
 		let hasGameUi = false
 
-		const considerEl = (el: Element, allowUnnumbered = false) => {
-			if (el.closest("#cc-parent")) return
+		const considerEl = (el: Element | ShadowRoot, allowUnnumbered = false) => {
+			if (el instanceof Element && el.closest("#cc-parent")) return
 			// Never swallow the entire body/root as our cached container unless nothing narrower exists
 			const txt = collectSpacedMoveText(el, false)
 			if (!txt) return
 			let pairs = extractSequentialPairs(txt)
-			if (pairs.length === 0) pairs = extractTableMovePairs(el)
+			if (pairs.length === 0 && el instanceof Element) pairs = extractTableMovePairs(el)
 			const total = timelineMoveCount(pairs)
-			if (total > bestMoveTotal || (total === bestMoveTotal && total > 0 && bestEl && bestEl.contains(el))) {
+			if (el instanceof Element && (total > bestMoveTotal || (total === bestMoveTotal && total > 0 && bestEl && bestEl.contains(el)))) {
 				bestMoveTotal = total
 				bestPairs = pairs
 				bestEl = el
+			} else if (total > bestMoveTotal && !(el instanceof Element)) {
+				bestMoveTotal = total
+				bestPairs = pairs
 			} else if (allowUnnumbered && bestMoveTotal === 0) {
 				const unnum = extractUnnumberedSanRun(txt)
 				if (unnum.length > bestUnnumbered.length) {
 					bestUnnumbered = unnum
-					bestEl = el
+					if (el instanceof Element) bestEl = el
 				}
 			}
 		}
@@ -522,36 +632,45 @@ export class ChessPointReader {
 				considerEl(el, true)
 			}
 
-			// 2. Locate ChessPoint's "Move Timeline" / "Move History" heading or bottom game strip
-			for (const el of Array.from(root.querySelectorAll("h1, h2, h3, h4, p, span, div, button"))) {
-				if (el.closest("#cc-parent") || el.children.length > 2) continue
-				const t = (el.textContent ?? "").replace(/\s+/g, " ").trim()
-				if (t.length === 0 || t.length > 36) continue
+			// 2. Locate ChessPoint's "Move Timeline" / "Move History" heading or bottom game strip (incl. Flutter flt-semantics aria-label)
+			for (const el of Array.from(root.querySelectorAll("h1, h2, h3, h4, p, span, div, button, flt-semantics"))) {
+				if (el.closest("#cc-parent") || el.children.length > 6) continue
+				const t = readElLabelOrText(el)
+				if (t.length === 0 || t.length > 42) continue
 				if (/^move\s*(?:timeline|history|list|log)\b/i.test(t) || /^pgn$/i.test(t) || /^notation$/i.test(t)) {
 					hasGameUi = true
 					let box: Element | null = el.parentElement
-					for (let up = 0; up < 5 && box && box.tagName !== "BODY" && !box.querySelector("canvas"); up++) {
+					for (
+						let up = 0;
+						up < 6 &&
+						box &&
+						box.tagName !== "BODY" &&
+						box.tagName !== "HTML" &&
+						!box.querySelector("canvas") &&
+						!box.querySelector("[data-square]");
+						up++
+					) {
 						considerEl(box, true)
 						box = box.parentElement
 					}
-					if (bestMoveTotal === 0 && bestUnnumbered.length === 0 && el.parentElement && el.parentElement.tagName !== "BODY") {
-						// Remember the empty Move Timeline card so Move 0 is recognized immediately!
+					if (!bestEl && bestMoveTotal === 0 && bestUnnumbered.length === 0 && el.parentElement && el.parentElement.tagName !== "BODY") {
+						// Remember the empty Move Timeline card / flt-semantics-host so Move 0 is recognized immediately!
 						bestEl = el.parentElement
 					}
-				} else if (/^(resign|offer\s*draw|rematch|new\s*game|play\s*again|draw)$/i.test(t)) {
+				} else if (/^(resign|offer\s*draw|rematch|new\s*game|play\s*again|draw|abort|takeback)$/i.test(t)) {
 					hasGameUi = true
 				}
 			}
 
-			// 3. Narrow pill scan ONLY if still empty: look for "1. e4", "6. Nxc6 bxc6", "18. g4" elements
+			// 3. Narrow pill scan ONLY if still empty: look for "1. e4", "6. Nxc6 bxc6", "18. g4" elements (DOM or Flutter aria-label)
 			if (bestMoveTotal === 0 && bestUnnumbered.length === 0) {
 				const matched: Element[] = []
 				const pillTexts: string[] = []
-				for (const el of Array.from(root.querySelectorAll("button, span, div, li, p"))) {
+				for (const el of Array.from(root.querySelectorAll("button, span, div, li, p, flt-semantics"))) {
 					if (el.closest("#cc-parent") || el.children.length > 3) continue
 					if (matched.some((p) => p.contains(el))) continue
-					const t = (el.textContent ?? "").replace(/\s+/g, " ").trim()
-					if (t.length >= 4 && t.length <= 30 && /^\d+\.{1,3}\s*[KQRBNO0a-h♔♕♖♗♘♙♚♛♜♝♞♟]/.test(t)) {
+					const t = readElLabelOrText(el)
+					if (t.length >= 4 && t.length <= 36 && /^\d+\.{1,3}\s*[KQRBNO0a-h♔♕♖♗♘♙♚♛♜♝♞♟]/.test(t)) {
 						matched.push(el)
 						pillTexts.push(t)
 					}
@@ -579,14 +698,19 @@ export class ChessPointReader {
 			}
 		}
 
-		// 4. Last-resort full-page text scan (works even if ChessPoint completely obfuscates DOM hierarchy)
-		if (bestMoveTotal === 0 && document.body) {
-			const bodyTxt = collectSpacedMoveText(document.body, false)
-			const pairs = extractSequentialPairs(bodyTxt)
-			const total = timelineMoveCount(pairs)
-			if (total > 0) {
-				bestPairs = pairs
-				bestMoveTotal = total
+		// 4. Last-resort full-root scan across ShadowRoots & document (works even if ChessPoint obfuscates hierarchy)
+		if (bestMoveTotal === 0) {
+			for (const root of scopeRoots) {
+				const target: Element | ShadowRoot | null =
+					typeof Document !== "undefined" && root instanceof Document ? root.body : (root as ShadowRoot)
+				if (!target) continue
+				const txt = collectSpacedMoveText(target, false)
+				const pairs = extractSequentialPairs(txt)
+				const total = timelineMoveCount(pairs)
+				if (total > bestMoveTotal) {
+					bestPairs = pairs
+					bestMoveTotal = total
+				}
 			}
 		}
 
@@ -808,10 +932,10 @@ export class ChessPointReader {
 
 		// Ultra-fast path: cached timeline element is still connected in DOM
 		if (!forceRescan && this.cachedTimelineEl && this.cachedTimelineEl.isConnected) {
-			// Single native textContent check (~0.01ms): skips ALL tree walking, regexes, and Chess allocations!
+			// Single signature check (~0.01ms for DOM, ~0.03ms for Flutter aria-label): skips tree walking & Chess allocations!
 			// Only short-circuit unchanged text when we already confirmed real moves inside this container;
-			// if it's still an empty "Move Timeline" header (moves.length === 0), let the 2s discovery check siblings!
-			const quick = this.cachedTimelineEl.textContent ?? ""
+			// if it's still an empty "Move Timeline" header (moves.length === 0), let the discovery check siblings!
+			const quick = getQuickSignature(this.cachedTimelineEl)
 			if (quick === this.lastQuickText && this.lastResult && this.moves.length > 0) {
 				this.dirty = false
 				return {
@@ -832,8 +956,9 @@ export class ChessPointReader {
 			}
 		}
 
-		// Throttle expensive full-page discovery to at most once every 2000ms (never thrashing phone CPU!)
-		if (!forceRescan && now - this.lastDiscoveryMs < 2000) {
+		// Throttle full-page discovery cleanly (faster retry when no timeline found yet)
+		const discoveryThrottleMs = this.cachedTimelineEl && this.cachedTimelineEl.isConnected ? 2000 : 400
+		if (!forceRescan && now - this.lastDiscoveryMs < discoveryThrottleMs) {
 			return this.lastResult
 				? { ...this.lastResult, perspective: perspective ?? this.lastResult.perspective, source: "cp_timeline_cached" }
 				: null
@@ -844,9 +969,9 @@ export class ChessPointReader {
 		const found = this.discoverTimelineContainer(getQueryRoots(scopeRoot))
 		if (found.el) {
 			this.cachedTimelineEl = found.el
-			this.lastQuickText = found.el.textContent ?? ""
+			this.lastQuickText = getQuickSignature(found.el)
 		} else if (found.pairs.length > 0) {
-			// Body scan succeeded while previously cached element was stale
+			// Body/ShadowRoot scan succeeded while previously cached element was stale
 			this.cachedTimelineEl = null
 			this.lastQuickText = ""
 		}

@@ -181,6 +181,254 @@ export const isCanvasCheckerboard = (data: Uint8ClampedArray, w: number, h: numb
 	return vHits / vTotal >= 0.42 && hHits / hTotal >= 0.42
 }
 
+/**
+ * Detects blank/unreadable WebGL backbuffers (e.g. before first paint or when preserveDrawingBuffer is false).
+ */
+export const isPixelBufferBlank = (data: Uint8ClampedArray, w: number, h: number): boolean => {
+	if (w < 8 || h < 8 || data.length < w * h * 4) return true
+	let minR = 255
+	let maxR = 0
+	let minG = 255
+	let maxG = 0
+	let minB = 255
+	let maxB = 0
+	let maxA = 0
+	const stepX = Math.max(1, (w / 14) | 0)
+	const stepY = Math.max(1, (h / 14) | 0)
+	for (let y = (stepY >> 1); y < h; y += stepY) {
+		for (let x = (stepX >> 1); x < w; x += stepX) {
+			const off = (y * w + x) * 4
+			const r = data[off]
+			const g = data[off + 1]
+			const b = data[off + 2]
+			const a = data[off + 3]
+			if (a > maxA) maxA = a
+			if (r < minR) minR = r
+			if (r > maxR) maxR = r
+			if (g < minG) minG = g
+			if (g > maxG) maxG = g
+			if (b < minB) minB = b
+			if (b > maxB) maxB = b
+		}
+	}
+	if (maxA < 10) return true
+	return (maxR - minR) + (maxG - minG) + (maxB - minB) < 22
+}
+
+/**
+ * Locates a square 8x8 chessboard sub-region inside a rectangular full-viewport <canvas>
+ * (such as Flutter Web CanvasKit on mobile portrait or desktop landscape screens).
+ */
+export const detectViewportBoardCrop = (
+	data: Uint8ClampedArray,
+	pw: number,
+	ph: number,
+): CanvasNormRect | null => {
+	if (pw < 80 || ph < 80 || isPixelBufferBlank(data, pw, ph)) return null
+	const minDim = Math.min(pw, ph)
+
+	const scoreCandidate = (left: number, top: number, size: number): { score: number; valid: boolean } => {
+		if (size < 64 || left < 0 || top < 0 || left + size > pw || top + size > ph) {
+			return { score: -1e9, valid: false }
+		}
+		const cell = size / 8
+		const ox = Math.max(1.2, cell * 0.12)
+		const oy = Math.max(1.2, cell * 0.12)
+
+		let vHits = 0
+		let hHits = 0
+		let vEnergySum = 0
+		let hEnergySum = 0
+		for (let k = 1; k <= 7; k++) {
+			const sx = left + k * cell
+			const sy = top + k * cell
+			for (let i = 0; i < 8; i++) {
+				// Avoid piece centers & bottom/left coordinate text: check top/bottom band near each seam
+				const py = top + (i + (i === 7 ? 0.18 : 0.22)) * cell
+				const px = left + (i + (i === 0 ? 0.80 : 0.78)) * cell
+				const ve = seamEnergy(data, pw, ph, sx + ox, py, sx - ox, py)
+				const he = seamEnergy(data, pw, ph, px, sy + oy, px, sy - oy)
+				vEnergySum += ve
+				hEnergySum += he
+				if (ve >= 15) vHits++
+				if (he >= 15) hHits++
+			}
+		}
+
+		// Sample square parity & interior flatness in the upper corners of every cell (avoids piece crowns & bottom coords)
+		const lR: number[] = []
+		const lG: number[] = []
+		const lB: number[] = []
+		const dR: number[] = []
+		const dG: number[] = []
+		const dB: number[] = []
+		const sqR = new Float32Array(64)
+		const sqG = new Float32Array(64)
+		const sqB = new Float32Array(64)
+		let interiorFlat = 0
+		for (let row = 0; row < 8; row++) {
+			const sy = top + (row + 0.10) * cell
+			for (let col = 0; col < 8; col++) {
+				const p1 = samplePixel(data, pw, ph, left + (col + 0.18) * cell, sy)
+				const p2 = samplePixel(data, pw, ph, left + (col + 0.82) * cell, sy)
+				const inDiff = Math.abs(p1.r - p2.r) + Math.abs(p1.g - p2.g) + Math.abs(p1.b - p2.b)
+				if (inDiff < 24) interiorFlat++
+				const mr = (p1.r + p2.r) * 0.5
+				const mg = (p1.g + p2.g) * 0.5
+				const mb = (p1.b + p2.b) * 0.5
+				const idx = row * 8 + col
+				sqR[idx] = mr
+				sqG[idx] = mg
+				sqB[idx] = mb
+				if (((row + col) & 1) === 0) {
+					lR.push(mr)
+					lG.push(mg)
+					lB.push(mb)
+				} else {
+					dR.push(mr)
+					dG.push(mg)
+					dB.push(mb)
+				}
+			}
+		}
+
+		const lightRefR = medianNum(lR)
+		const lightRefG = medianNum(lG)
+		const lightRefB = medianNum(lB)
+		const darkRefR = medianNum(dR)
+		const darkRefG = medianNum(dG)
+		const darkRefB = medianNum(dB)
+		const lightDarkSep =
+			Math.abs(lightRefR - darkRefR) + Math.abs(lightRefG - darkRefG) + Math.abs(lightRefB - darkRefB)
+		if (lightDarkSep < 26) return { score: -1e9, valid: false }
+
+		let parityMatches = 0
+		const rowLight = new Uint8Array(8)
+		const rowDark = new Uint8Array(8)
+		const colLight = new Uint8Array(8)
+		const colDark = new Uint8Array(8)
+		const sqTol = Math.max(24, lightDarkSep * 0.48)
+		for (let row = 0; row < 8; row++) {
+			for (let col = 0; col < 8; col++) {
+				const idx = row * 8 + col
+				const isEven = ((row + col) & 1) === 0
+				const dLight =
+					Math.abs(sqR[idx] - lightRefR) + Math.abs(sqG[idx] - lightRefG) + Math.abs(sqB[idx] - lightRefB)
+				const dDark =
+					Math.abs(sqR[idx] - darkRefR) + Math.abs(sqG[idx] - darkRefG) + Math.abs(sqB[idx] - darkRefB)
+				if (isEven ? dLight + 8 < dDark : dDark + 8 < dLight) {
+					parityMatches++
+					if (isEven && dLight <= sqTol) {
+						rowLight[row]++
+						colLight[col]++
+					} else if (!isEven && dDark <= sqTol) {
+						rowDark[row]++
+						colDark[col]++
+					}
+				}
+			}
+		}
+
+		// Ensure outer borders (row 0/7, col 0/7) are real alternating board edges, not shifted onto uniform canvas bg
+		const edgesValid =
+			rowLight[0] >= 2 &&
+			rowDark[0] >= 2 &&
+			rowLight[7] >= 2 &&
+			rowDark[7] >= 2 &&
+			colLight[0] >= 2 &&
+			colDark[0] >= 2 &&
+			colLight[7] >= 2 &&
+			colDark[7] >= 2
+
+		const vFrac = vHits / 56
+		const hFrac = hHits / 56
+		const pFrac = parityMatches / 64
+		const valid = edgesValid && vFrac >= 0.45 && hFrac >= 0.45 && pFrac >= 0.60
+		const score =
+			(edgesValid ? 200 : 0) +
+			(vHits + hHits) * 8 +
+			parityMatches * 10 +
+			interiorFlat * 4 +
+			Math.min(180, (vEnergySum + hEnergySum) / 56) +
+			Math.min(80, lightDarkSep * 0.25)
+		return { score, valid }
+	}
+
+	let bestScore = -1e9
+	let bestRect: { left: number; top: number; size: number } | null = null
+	let bestValid = false
+
+	const sizes =
+		pw <= ph
+			? [0.96, 0.92, 0.88, 0.82, 0.74].map((f) => Math.round(minDim * f))
+			: [0.94, 0.86, 0.78, 0.70, 0.60, 0.50].map((f) => Math.round(minDim * f))
+
+	for (const size of sizes) {
+		if (size < 68 || size > pw || size > ph) continue
+		const stepY = Math.max(2, Math.round(size / 36))
+		const leftCandidates: number[] = []
+		if (pw <= ph) {
+			const c = Math.round((pw - size) / 2)
+			leftCandidates.push(c)
+			if (c >= 3) leftCandidates.push(c - 3, c + 3)
+		} else {
+			const stepX = Math.max(3, Math.round(size / 32))
+			for (let lx = 0; lx <= pw - size; lx += stepX) {
+				leftCandidates.push(lx)
+			}
+			const centeredX = Math.round((pw - size) / 2)
+			leftCandidates.push(centeredX)
+		}
+
+		for (const lx of leftCandidates) {
+			if (lx < 0 || lx + size > pw) continue
+			for (let ty = 0; ty <= ph - size; ty += stepY) {
+				const res = scoreCandidate(lx, ty, size)
+				if (res.score > bestScore && (res.valid || !bestValid)) {
+					bestScore = res.score
+					bestRect = { left: lx, top: ty, size }
+					bestValid = res.valid
+				} else if (res.valid && !bestValid) {
+					bestScore = res.score
+					bestRect = { left: lx, top: ty, size }
+					bestValid = true
+				}
+			}
+		}
+	}
+
+	if (!bestRect || !bestValid) return null
+
+	// Local 1px coordinate & scale refinement (eliminates any 1-3px drift across rank 8 / file h)
+	let { left, top, size } = bestRect
+	for (const ds of [-6, -4, -3, -2, -1, 0, 1, 2, 3, 4, 6]) {
+		const candS = size + ds
+		if (candS < 68 || candS > pw || candS > ph) continue
+		for (let dt = -5; dt <= 5; dt++) {
+			const candT = top + dt
+			if (candT < 0 || candT + candS > ph) continue
+			for (let dl = -5; dl <= 5; dl++) {
+				const candL = left + dl
+				if (candL < 0 || candL + candS > pw) continue
+				const res = scoreCandidate(candL, candT, candS)
+				if (res.valid && res.score > bestScore) {
+					bestScore = res.score
+					left = candL
+					top = candT
+					size = candS
+				}
+			}
+		}
+	}
+
+	return {
+		rx: left / pw,
+		ry: top / ph,
+		rw: size / pw,
+		rh: size / ph,
+	}
+}
+
 const BG_EDGE_FRACS: [number, number][] = [
 	[0.20, 0.13],
 	[0.50, 0.12],
@@ -290,6 +538,9 @@ export const analyzeCanvasPixels = (
 			// 9x9 inner grid sampling
 			const gridN = 9
 			const gridLuma = new Float32Array(gridN * gridN)
+			const gridR = new Uint8Array(gridN * gridN)
+			const gridG = new Uint8Array(gridN * gridN)
+			const gridB = new Uint8Array(gridN * gridN)
 			const coreLumas: number[] = []
 			const pieceLumas: number[] = []
 			let diffCount = 0
@@ -306,7 +557,11 @@ export const analyzeCanvasPixels = (
 				for (let gx = 0; gx < gridN; gx++) {
 					const px = sqLeft + (0.21 + gx * (0.58 / (gridN - 1))) * cellW
 					const s = samplePixel(data, w, h, px, py)
-					gridLuma[gy * gridN + gx] = s.lu
+					const gIdx = gy * gridN + gx
+					gridLuma[gIdx] = s.lu
+					gridR[gIdx] = s.r
+					gridG[gIdx] = s.g
+					gridB[gIdx] = s.b
 
 					const manhattan = Math.abs(s.r - bgR) + Math.abs(s.g - bgG) + Math.abs(s.b - bgB)
 					const isDarkPx = (s.lu < bgLuma - 34 && (s.lu < 122 || s.sat < 42)) || (bgLuma < 90 && s.lu < 45)
@@ -339,11 +594,21 @@ export const analyzeCanvasPixels = (
 					const i9 = gy * gridN + gx
 					if (gx + 1 < gridN) {
 						edgePairs++
-						if (Math.abs(gridLuma[i9] - gridLuma[i9 + 1]) >= 26) edgeHits++
+						const dl = Math.abs(gridLuma[i9] - gridLuma[i9 + 1])
+						const dc =
+							Math.abs(gridR[i9] - gridR[i9 + 1]) +
+							Math.abs(gridG[i9] - gridG[i9 + 1]) +
+							Math.abs(gridB[i9] - gridB[i9 + 1])
+						if (dl >= 26 || dc >= 75) edgeHits++
 					}
 					if (gy + 1 < gridN) {
 						edgePairs++
-						if (Math.abs(gridLuma[i9] - gridLuma[i9 + gridN]) >= 26) edgeHits++
+						const dl = Math.abs(gridLuma[i9] - gridLuma[i9 + gridN])
+						const dc =
+							Math.abs(gridR[i9] - gridR[i9 + gridN]) +
+							Math.abs(gridG[i9] - gridG[i9 + gridN]) +
+							Math.abs(gridB[i9] - gridB[i9 + gridN])
+						if (dl >= 26 || dc >= 75) edgeHits++
 					}
 				}
 			}
@@ -375,8 +640,8 @@ export const analyzeCanvasPixels = (
 						: coreMedian >= 140 ||
 						  pMedian >= 132 ||
 						  (centerBrightAboveBg >= 4 && centerSolidDark <= 9 && centerBrightWhite >= centerSolidDark) ||
-						  (coreP80 >= 180 && centerSolidDark <= 8 && centerBrightAboveBg >= 4) ||
-						  (whiteRatio >= 0.12 && darkRatio < 0.35)
+						  (coreP80 >= 180 && centerSolidDark <= 8 && centerBrightAboveBg >= Math.max(4, centerSolidDark)) ||
+						  (whiteRatio >= 0.12 && whiteRatio >= darkRatio * 0.9 && centerBrightAboveBg >= centerSolidDark && darkRatio < 0.35)
 
 				visWhite[idx] = isWhite
 				if (includeDescriptors) {
@@ -688,6 +953,11 @@ export class CanvasBoardTracker {
 	private prevSample: CanvasBoardSample | null = null
 	private offCanvas: HTMLCanvasElement | null = null
 	private offCtx: CanvasRenderingContext2D | null = null
+	private probeCanvas: HTMLCanvasElement | null = null
+	private probeCtx: CanvasRenderingContext2D | null = null
+	private cachedCropNorm: CanvasNormRect | null = null
+	private cachedCropDimKey = ""
+	private lastCropProbeMs = 0
 	private lastNormRect: CanvasNormRect = { rx: 0, ry: 0, rw: 1, rh: 1 }
 	private lastTimelineSig = ""
 	private lastReconstructSig = ""
@@ -723,26 +993,97 @@ export class CanvasBoardTracker {
 			this.lastCommittedVisSig = ""
 			this.pendingVisSig = ""
 			this.pendingStableFrames = 0
+			this.hasRawHash = false
 		}
 	}
 
 	public resetGridCache() {
 		this.cachedGridRect = null
 		this.cachedDimKey = ""
+		this.cachedCropNorm = null
+		this.cachedCropDimKey = ""
+		this.lastCropProbeMs = 0
+		this.hasRawHash = false
+	}
+
+	public resetSession() {
+		this.chess = new Chess()
+		this.fenHistory = [this.chess.fen()]
+		this.moveCount = 0
+		this.perspective = "White"
+		this.pendingVisSig = ""
+		this.pendingStableFrames = 0
+		this.lastCommittedVisSig = ""
+		this.prevSample = null
+		this.lastTimelineSig = ""
+		this.lastReconstructSig = ""
+		this.lastResult = null
+		this.resetGridCache()
 	}
 
 	public getLastNormRect(): CanvasNormRect {
 		return this.lastNormRect
 	}
 
-	public snapshotCanvas(canvas: HTMLCanvasElement): { data: Uint8ClampedArray; w: number; h: number } | null {
-		const cw = canvas.width
-		const ch = canvas.height
-		if (cw < 64 || ch < 64) return null
+	public getCropNormRect(): CanvasNormRect {
+		return this.cachedCropNorm ?? { rx: 0, ry: 0, rw: 1, rh: 1 }
+	}
+
+	public snapshotCanvas(
+		canvas: HTMLCanvasElement,
+		layers?: HTMLCanvasElement[] | null,
+	): { data: Uint8ClampedArray; w: number; h: number } | null {
+		const stack = layers && layers.length > 0 ? layers : [canvas]
+		const primary = stack.find((c) => c.width >= 64 && c.height >= 64)
+		if (!primary) return null
 		try {
-			// Normalize into a lean 128x128 offscreen 2D buffer (4x fewer pixels than 256x256 -> drastically faster on phones!).
 			const sz = 128
-			const doc = canvas.ownerDocument ?? document
+			const cw = primary.width
+			const ch = primary.height
+			const doc = primary.ownerDocument ?? document
+			const isRectangular = Math.abs(cw - ch) > Math.max(cw, ch) * 0.14
+			const cropDimKey = `${cw}x${ch}`
+
+			if (!isRectangular) {
+				this.cachedCropNorm = { rx: 0, ry: 0, rw: 1, rh: 1 }
+				this.cachedCropDimKey = cropDimKey
+			} else {
+				const now = Date.now()
+				if (this.cachedCropDimKey !== cropDimKey || (!this.cachedCropNorm && now - this.lastCropProbeMs >= 350)) {
+					this.lastCropProbeMs = now
+					const minDim = Math.min(cw, ch)
+					const scale = Math.min(1, 192 / minDim)
+					const pw = Math.max(64, Math.round(cw * scale))
+					const ph = Math.max(64, Math.round(ch * scale))
+					if (!this.probeCanvas) {
+						this.probeCanvas = doc.createElement("canvas")
+					}
+					if (this.probeCanvas.width !== pw || this.probeCanvas.height !== ph) {
+						this.probeCanvas.width = pw
+						this.probeCanvas.height = ph
+						this.probeCtx = this.probeCanvas.getContext("2d", { willReadFrequently: true })
+					}
+					if (this.probeCtx) {
+						this.probeCtx.clearRect(0, 0, pw, ph)
+						for (const layer of stack) {
+							if (layer.width >= 32 && layer.height >= 32) {
+								this.probeCtx.drawImage(layer, 0, 0, pw, ph)
+							}
+						}
+						const pImg = this.probeCtx.getImageData(0, 0, pw, ph)
+						const foundCrop = detectViewportBoardCrop(pImg.data, pw, ph)
+						this.cachedCropNorm = foundCrop
+						this.cachedCropDimKey = cropDimKey
+						this.cachedGridRect = null
+						this.cachedDimKey = ""
+						this.hasRawHash = false
+					}
+				}
+				if (!this.cachedCropNorm) return null
+			}
+
+			const crop = this.cachedCropNorm ?? { rx: 0, ry: 0, rw: 1, rh: 1 }
+			// Normalize the cropped board into a lean 128x128 offscreen 2D buffer (drastically faster on phones!).
 			if (!this.offCanvas) {
 				this.offCanvas = doc.createElement("canvas")
 				this.offCanvas.width = sz
@@ -751,18 +1092,41 @@ export class CanvasBoardTracker {
 			}
 			if (this.offCtx) {
 				this.offCtx.clearRect(0, 0, sz, sz)
-				this.offCtx.drawImage(canvas, 0, 0, sz, sz)
+				for (const layer of stack) {
+					if (layer.width >= 32 && layer.height >= 32) {
+						if (isRectangular) {
+							const sx = crop.rx * layer.width
+							const sy = crop.ry * layer.height
+							const sw = Math.max(16, crop.rw * layer.width)
+							const sh = Math.max(16, crop.rh * layer.height)
+							this.offCtx.drawImage(layer, sx, sy, sw, sh, 0, 0, sz, sz)
+						} else {
+							this.offCtx.drawImage(layer, 0, 0, sz, sz)
+						}
+					}
+				}
 				const img = this.offCtx.getImageData(0, 0, sz, sz)
+				if (isPixelBufferBlank(img.data, sz, sz)) return null
+				if (isRectangular && !isCanvasCheckerboard(img.data, sz, sz)) {
+					// Layout navigated (e.g. Game -> Lobby or rotated): invalidate stale crop and re-probe on next check!
+					this.cachedCropNorm = null
+					this.cachedCropDimKey = ""
+					this.cachedGridRect = null
+					this.hasRawHash = false
+					return null
+				}
 				return { data: img.data, w: sz, h: sz }
 			}
 		} catch {
 			// Fall back to direct 2D context read below
 		}
 		try {
-			const ctx = canvas.getContext("2d", { willReadFrequently: true }) ?? canvas.getContext("2d")
+			const ctx = primary.getContext("2d", { willReadFrequently: true }) ?? primary.getContext("2d")
 			if (!ctx) return null
-			const img = ctx.getImageData(0, 0, cw, ch)
-			return { data: img.data, w: cw, h: ch }
+			const img = ctx.getImageData(0, 0, primary.width, primary.height)
+			return isPixelBufferBlank(img.data, primary.width, primary.height)
+				? null
+				: { data: img.data, w: primary.width, h: primary.height }
 		} catch {
 			return null
 		}
@@ -1233,7 +1597,9 @@ export class CanvasBoardTracker {
 				rawHash = Math.imul(rawHash ^ data[off2 + 2], 16777619)
 			}
 		}
+		const stabilitySettled = !requireStability || this.pendingStableFrames >= 2 || this.lastCommittedVisSig === ""
 		if (
+			stabilitySettled &&
 			this.hasRawHash &&
 			rawHash === this.lastRawHash &&
 			this.lastResult &&
@@ -1251,6 +1617,13 @@ export class CanvasBoardTracker {
 		}
 		// Skip expensive 16x16 piece descriptors on normal frames — only compute when needed for learning/reconstruction!
 		const sample = analyzeCanvasPixels(data, w, h, this.cachedGridRect, false)
+		const crop = this.cachedCropNorm ?? { rx: 0, ry: 0, rw: 1, rh: 1 }
+		sample.normRect = {
+			rx: crop.rx + sample.normRect.rx * crop.rw,
+			ry: crop.ry + sample.normRect.ry * crop.rh,
+			rw: sample.normRect.rw * crop.rw,
+			rh: sample.normRect.rh * crop.rh,
+		}
 		this.lastNormRect = sample.normRect
 
 		// 0. Instant fast-path when neither canvas pixels nor timeline changed
@@ -1503,8 +1876,9 @@ export class CanvasBoardTracker {
 	public syncFromCanvas(
 		canvas: HTMLCanvasElement,
 		timelineHint?: { fen: string; moveCount: number; turn: Color } | null,
+		layers?: HTMLCanvasElement[] | null,
 	): CanvasTrackerResult | null {
-		const snap = this.snapshotCanvas(canvas)
+		const snap = this.snapshotCanvas(canvas, layers)
 		if (!snap) return null
 		return this.syncFromPixels(snap.data, snap.w, snap.h, timelineHint, true)
 	}

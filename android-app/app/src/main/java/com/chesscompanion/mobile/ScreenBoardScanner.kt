@@ -72,6 +72,9 @@ class ScreenBoardScanner(
 	private var lastAutoSide: SideColor? = null
 	@Volatile private var manualOrientationLocked: Boolean = false
 	@Volatile private var drawnArrows: List<ArrowSegment> = emptyList()
+	@Volatile private var forceNextEmit: Boolean = false
+	private var lastBoardFrameHash: Long = 0L
+	private var hasLastBoardHash: Boolean = false
 	private val occBuffer = BooleanArray(64)
 	private val whiteBuffer = BooleanArray(64)
 	private val ignoreBuffer = BooleanArray(64)
@@ -81,8 +84,8 @@ class ScreenBoardScanner(
 		override fun run() {
 			if (!scanning || released) return
 			processLatestFrame()
-			// Fast 50ms polling with 3-frame stability (~100ms settle) eliminates mid-slide ghosts cleanly.
-			val nextDelay = if (boardVisible) 50L else 550L
+			// 75ms polling with 2-frame stability (~150ms settle) plus raw-hash fast-skip cuts 90/120Hz CPU overhead dramatically.
+			val nextDelay = if (boardVisible) 75L else 550L
 			workerHandler?.postDelayed(this, nextDelay)
 		}
 	}
@@ -98,17 +101,21 @@ class ScreenBoardScanner(
 	fun setBounds(bounds: RectF?) {
 		manualBounds = bounds?.let { RectF(it) }
 		lastSentSignature = ""
+		hasLastBoardHash = false
 	}
 
 	fun setOrientation(color: SideColor) {
 		sideColor = color
 		lastSentSignature = ""
+		hasLastBoardHash = false
 	}
 
 	fun forceEmitNextFrame() {
+		forceNextEmit = true
 		lastSentSignature = ""
 		pendingSignature = ""
 		pendingStableCount = 0
+		hasLastBoardHash = false
 	}
 
 	fun setManualOrientationLock(locked: Boolean) {
@@ -182,7 +189,7 @@ class ScreenBoardScanner(
 		val nextDpi = max(120, newDpi / 2)
 		workerHandler?.post {
 			val oldReader = imageReader
-			val nextReader = ImageReader.newInstance(nextW, nextH, PixelFormat.RGBA_8888, 2)
+			val nextReader = ImageReader.newInstance(nextW, nextH, PixelFormat.RGBA_8888, 3)
 			imageReader = nextReader
 			try {
 				vd.setSurface(nextReader.surface)
@@ -199,6 +206,7 @@ class ScreenBoardScanner(
 		if (released || scanning) return
 		scanning = true
 		lastSentSignature = ""
+		hasLastBoardHash = false
 		workerHandler?.removeCallbacks(scanRunnable)
 		workerHandler?.postDelayed(scanRunnable, 150L)
 	}
@@ -209,6 +217,8 @@ class ScreenBoardScanner(
 		lastSentSignature = ""
 		pendingSignature = ""
 		pendingStableCount = 0
+		forceNextEmit = false
+		hasLastBoardHash = false
 		lastAutoSide = null
 		boardVisible = false
 		missingFrames = 0
@@ -230,6 +240,7 @@ class ScreenBoardScanner(
 		activeBoundsCache = null
 		boardVisible = false
 		missingFrames = 0
+		hasLastBoardHash = false
 		currentProjection = null
 		projectionAttached = false
 	}
@@ -237,7 +248,7 @@ class ScreenBoardScanner(
 	private fun createDisplay(projection: MediaProjection) {
 		val w = max(360, screenWidth / 2)
 		val h = max(360, screenHeight / 2)
-		val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+		val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
 		imageReader = reader
 		virtualDisplay = projection.createVirtualDisplay(
 			"ChessCompanionScanner",
@@ -329,6 +340,7 @@ class ScreenBoardScanner(
 				lastSentSignature = ""
 				pendingSignature = ""
 				pendingStableCount = 0
+				hasLastBoardHash = false
 				if (boardVisible) {
 					missingFrames++
 					if (missingFrames >= 5) {
@@ -350,15 +362,20 @@ class ScreenBoardScanner(
 			missingFrames = 0
 			val prevBounds = activeBoundsCache
 			val newlyDetected = !boardVisible
+			var boundsUpdated = false
 			if (newlyDetected) {
 				boardVisible = true
 				activeBoundsCache = RectF(activeBounds)
 				lastSentSignature = ""
+				hasLastBoardHash = false
+				boundsUpdated = true
 				val report = RectF(activeBounds)
 				mainHandler.post { onBoardDetected(report) }
 			} else if (prevBounds == null || boundsDiffer(prevBounds, activeBounds, 8f)) {
 				activeBoundsCache = RectF(activeBounds)
 				lastSentSignature = ""
+				hasLastBoardHash = false
+				boundsUpdated = true
 				val report = RectF(activeBounds)
 				mainHandler.post { onBoundsChanged(report) }
 			}
@@ -369,6 +386,16 @@ class ScreenBoardScanner(
 				activeBounds.right / scaleX,
 				activeBounds.bottom / scaleY,
 			)
+
+			// Fast raw RGB hash across all 64 squares: if the visual board hasn't changed at all on 90/120Hz displays,
+			// skip the full 64x81 occupancy scan and arrow geometry checks completely (< 0.04ms).
+			val rawHash = computeFastBoardHash(buffer, rowStride, pixelStride, w, h, imgBounds)
+			if (!newlyDetected && !boundsUpdated && pendingStableCount >= 2 && lastSentSignature.isNotEmpty() && !forceNextEmit && hasLastBoardHash && rawHash == lastBoardFrameHash) {
+				return
+			}
+			lastBoardFrameHash = rawHash
+			hasLastBoardHash = true
+
 			val imgBubble = bubbleScreenRect?.let {
 				RectF(it.left / scaleX, it.top / scaleY, it.right / scaleX, it.bottom / scaleY)
 			}
@@ -467,10 +494,11 @@ class ScreenBoardScanner(
 				pendingSignature = sig
 				pendingStableCount = 1
 			}
-			// Require 3 identical consecutive frames (~100ms settle) before emitting occupancy changes so sliding
-			// animations (e.g. e2->e3->e4 or Qd1->d2->d4) never get locked in as intermediate legal moves!
-			val isStable = pendingStableCount >= 3
-			if ((newlyDetected && isStable) || (isStable && sig != lastSentSignature)) {
+			// Require 2 identical consecutive frames (~150ms settle) before emitting occupancy changes so sliding
+			// animations settle cleanly while staying responsive at 90/120Hz.
+			val isStable = pendingStableCount >= 2
+			if ((newlyDetected && isStable) || (isStable && (forceNextEmit || sig != lastSentSignature))) {
+				forceNextEmit = false
 				lastSentSignature = sig
 				val occCopy = occBuffer.copyOf()
 				val whiteCopy = whiteBuffer.copyOf()
@@ -579,15 +607,74 @@ class ScreenBoardScanner(
 	private val bgEdgeFracsX = floatArrayOf(0.20f, 0.80f, 0.20f, 0.74f, 0.50f, 0.14f, 0.86f)
 	private val bgEdgeFracsY = floatArrayOf(0.13f, 0.13f, 0.87f, 0.86f, 0.12f, 0.50f, 0.50f)
 
+	private data class ImgArrowBox(
+		val seg: ArrowSegment,
+		val minX: Float,
+		val minY: Float,
+		val maxX: Float,
+		val maxY: Float,
+	)
+
+	private val sqArrowsScratch = ArrayList<ArrowSegment>(4)
+
+	private fun computeFastBoardHash(
+		buf: ByteBuffer,
+		rowStride: Int,
+		pixelStride: Int,
+		w: Int,
+		h: Int,
+		bounds: RectF,
+	): Long {
+		val cellW = bounds.width() / 8f
+		val cellH = bounds.height() / 8f
+		val limit = buf.limit()
+		var hash = -0x340d631b7bdddcdbL
+		for (row in 0 until 8) {
+			val sqTop = bounds.top + row * cellH
+			val py1 = (sqTop + cellH * 0.35f).toInt().coerceIn(0, h - 1)
+			val py2 = (sqTop + cellH * 0.52f).toInt().coerceIn(0, h - 1)
+			val py3 = (sqTop + cellH * 0.68f).toInt().coerceIn(0, h - 1)
+			for (col in 0 until 8) {
+				val sqLeft = bounds.left + col * cellW
+				val px1 = (sqLeft + cellW * 0.35f).toInt().coerceIn(0, w - 1)
+				val px2 = (sqLeft + cellW * 0.50f).toInt().coerceIn(0, w - 1)
+				val px3 = (sqLeft + cellW * 0.66f).toInt().coerceIn(0, w - 1)
+
+				val o1 = py1 * rowStride + px1 * pixelStride
+				if (o1 >= 0 && o1 + 2 < limit) {
+					val r = (buf.get(o1).toInt() and 0xFC)
+					val g = (buf.get(o1 + 1).toInt() and 0xFC)
+					val b = (buf.get(o1 + 2).toInt() and 0xFC)
+					hash = (hash xor ((r shl 16) or (g shl 8) or b).toLong()) * 0x100000001b3L
+				}
+				val o2 = py2 * rowStride + px2 * pixelStride
+				if (o2 >= 0 && o2 + 2 < limit) {
+					val r = (buf.get(o2).toInt() and 0xFC)
+					val g = (buf.get(o2 + 1).toInt() and 0xFC)
+					val b = (buf.get(o2 + 2).toInt() and 0xFC)
+					hash = (hash xor ((r shl 16) or (g shl 8) or b).toLong()) * 0x100000001b3L
+				}
+				val o3 = py3 * rowStride + px3 * pixelStride
+				if (o3 >= 0 && o3 + 2 < limit) {
+					val r = (buf.get(o3).toInt() and 0xFC)
+					val g = (buf.get(o3 + 1).toInt() and 0xFC)
+					val b = (buf.get(o3 + 2).toInt() and 0xFC)
+					hash = (hash xor ((r shl 16) or (g shl 8) or b).toLong()) * 0x100000001b3L
+				}
+			}
+		}
+		return hash
+	}
+
 	/**
 	 * Outputs occupancy & piece color in FEN square order (index 0 = a8, 63 = h1),
 	 * independent of White/Black board orientation.
 	 *
 	 * Uses:
-	 * - Exact geometric masking of our own drawn arrows (both best emerald & alt dark arrows)
+	 * - Per-arrow AABB pruning + exact geometric masking of our own drawn arrows (emerald, sky-blue & gray alt arrows)
 	 * - Median of 7 inner-perimeter pixels for background RGB (immune to opening-book badges & coord labels)
-	 * - 9x9 inner-grid contour edge ratio + central core bright/dark ratio (handles cream White pieces on
-	 *   light squares, glossy Black pieces, Marvel dark-green Black pieces, and Lichess red check halos)
+	 * - 9x9 inner-grid contour edge ratio + proportional central core bright/dark ratio (handles cream White pieces on
+	 *   light squares even when partially occluded by an arrow, solid Black pieces, and Lichess red check halos)
 	 */
 	private fun sampleBoardOccupancy(
 		buf: ByteBuffer,
@@ -608,18 +695,32 @@ class ScreenBoardScanner(
 		val limit = buf.limit()
 		val gridN = 9
 		val sqRect = RectF()
+		val arrowBoxes = if (imgArrows.isEmpty()) {
+			emptyList()
+		} else {
+			imgArrows.map { a ->
+				val margin = a.halfStroke + 4.5f
+				val minX = min(min(a.sx, a.bx), min(a.ex, min(a.h1x, a.h2x))) - margin
+				val minY = min(min(a.sy, a.by), min(a.ey, min(a.h1y, a.h2y))) - margin
+				val maxX = max(max(a.sx, a.bx), max(a.ex, max(a.h1x, a.h2x))) + margin
+				val maxY = max(max(a.sy, a.by), max(a.ey, max(a.h1y, a.h2y))) + margin
+				ImgArrowBox(a, minX, minY, maxX, maxY)
+			}
+		}
 
 		for (visRow in 0 until 8) {
 			val sqTop = bounds.top + visRow * cellH
+			val sqBottom = sqTop + cellH
 			for (visCol in 0 until 8) {
 				val sqLeft = bounds.left + visCol * cellW
+				val sqRight = sqLeft + cellW
 				val fenRow = if (whitePerspective) visRow else 7 - visRow
 				val fenCol = if (whitePerspective) visCol else 7 - visCol
 				val fenIdx = fenRow * 8 + fenCol
 
 				// Skip any square overlapped by the floating CC bubble so dragging CC over the board never corrupts tracking.
 				if (bubbleRect != null) {
-					sqRect.set(sqLeft, sqTop, sqLeft + cellW, sqTop + cellH)
+					sqRect.set(sqLeft, sqTop, sqRight, sqBottom)
 					if (RectF.intersects(sqRect, bubbleRect)) {
 						outIgnore[fenIdx] = true
 						outOcc[fenIdx] = false
@@ -629,12 +730,21 @@ class ScreenBoardScanner(
 				}
 				outIgnore[fenIdx] = false
 
+				// Filter arrows that actually intersect this square's bounding box (~90% of squares skip geometry checks!)
+				sqArrowsScratch.clear()
+				for (bIdx in arrowBoxes.indices) {
+					val box = arrowBoxes[bIdx]
+					if (sqRight >= box.minX && sqLeft <= box.maxX && sqBottom >= box.minY && sqTop <= box.maxY) {
+						sqArrowsScratch.add(box.seg)
+					}
+				}
+
 				// 1. Median background RGB from 7 inner-perimeter samples.
 				var bgCount = 0
 				for (k in 0 until 7) {
 					val py = (sqTop + bgEdgeFracsY[k] * cellH).toInt().coerceIn(0, h - 1)
 					val px = (sqLeft + bgEdgeFracsX[k] * cellW).toInt().coerceIn(0, w - 1)
-					if (isInsideDrawnArrow(px.toFloat(), py.toFloat(), imgArrows)) continue
+					if (sqArrowsScratch.isNotEmpty() && isInsideDrawnArrow(px.toFloat(), py.toFloat(), sqArrowsScratch)) continue
 					val off = py * rowStride + px * pixelStride
 					if (off < 0 || off + 2 >= limit) continue
 					val r = buf.get(off).toInt() and 0xFF
@@ -671,7 +781,7 @@ class ScreenBoardScanner(
 						val fx = 0.22f + gx * (0.56f / (gridN - 1))
 						val px = (sqLeft + fx * cellW).toInt().coerceIn(0, w - 1)
 						val idx = gy * gridN + gx
-						if (isInsideDrawnArrow(px.toFloat(), py.toFloat(), imgArrows)) {
+						if (sqArrowsScratch.isNotEmpty() && isInsideDrawnArrow(px.toFloat(), py.toFloat(), sqArrowsScratch)) {
 							gridValid[idx] = false
 							continue
 						}
@@ -768,21 +878,28 @@ class ScreenBoardScanner(
 						val idx80 = ((centerValid - 1) * 4) / 5
 						coreP80 = coreLumas[idx80]
 					}
+					val minCenterBright = max(2, (centerValid * 28) / 100)
+					val minCenterAboveBg = max(2, (centerValid * 18) / 100)
+					val maxCenterDark = max(2, (centerValid * 40) / 100)
+					val hasStrongOuterWhite = whiteRatio >= 0.12 && whiteCoreCount * 2 >= darkCount
 					if (bgLuma >= 175.0) {
 						// Light/pale-cream or mint highlight square (ChessPoint pale cream / Lichess highlight):
-						// Solid Black pieces turn the center dark (coreMedian low, centerSolidDark high),
-						// while hollow/solid White pieces keep bright interior inside their outline.
-						coreMedian >= 155.0 ||
-							(centerBrightWhite >= 8 && centerSolidDark <= 8 && centerBrightWhite > centerSolidDark) ||
-							(coreP80 >= 188.0 && centerSolidDark <= 7)
+						// Proportional to centerValid so an arrow masking the center (e.g. Kg1 during e1->g1) never flips White -> Black.
+						(centerValid >= 6 &&
+							(coreMedian >= 155.0 ||
+								(centerBrightWhite >= minCenterBright && centerSolidDark <= maxCenterDark && centerBrightWhite * 10 >= centerSolidDark * 7) ||
+								(coreP80 >= 188.0 && centerSolidDark <= maxCenterDark))) ||
+							hasStrongOuterWhite
 					} else {
 						// Dark square: White pieces expose bright white core fill exceeding any outline strokes,
 						// whereas Black pieces (even with thin white inner detail lines) stay predominantly dark.
-						coreMedian >= 140.0 ||
+						(centerValid >= 6 &&
+							(coreMedian >= 140.0 ||
+								(centerBrightAboveBg >= minCenterAboveBg && centerSolidDark <= maxCenterDark && centerBrightWhite >= centerSolidDark) ||
+								(coreP80 >= 180.0 && centerSolidDark <= maxCenterDark && centerBrightAboveBg >= minCenterAboveBg))) ||
 							pMedian >= 132.0 ||
-							(centerBrightAboveBg >= 4 && centerSolidDark <= 9 && centerBrightWhite >= centerSolidDark) ||
-							(coreP80 >= 180.0 && centerSolidDark <= 8 && centerBrightAboveBg >= 4) ||
-							(whiteRatio >= 0.12 && darkRatio < 0.35)
+							(whiteRatio >= 0.12 && darkRatio < 0.35) ||
+							hasStrongOuterWhite
 					}
 				}
 

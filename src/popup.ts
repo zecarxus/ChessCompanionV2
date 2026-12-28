@@ -8,6 +8,7 @@ import {
 	getChessPointStatus,
 	hasCanvasBoard,
 	isChessPointActive,
+	markChessPointDirty,
 	setCanvasPerspectiveHint,
 	setChessPointReadMode,
 } from "./content.js"
@@ -780,6 +781,11 @@ export const loadPopup = () => {
 	})
 	refreshCpModeUi()
 	setTimeout(refreshCpModeUi, 800)
+	setInterval(() => {
+		if (parent.style.display !== "none" && isChessPointActive()) {
+			refreshCpModeUi()
+		}
+	}, 1200)
 
 	/* ------------------------------ Start button ------------------------------ */
 	const currentBM = document.getElementById("cc-current-bm") as HTMLSpanElement
@@ -791,6 +797,7 @@ export const loadPopup = () => {
 		if (startButton.innerText === "Stopping...") return
 
 		if (startButton.innerText === "Start hack") {
+			markChessPointDirty()
 			syncFromBoardPerspective()
 			refreshCpModeUi()
 			let chess: Chess
