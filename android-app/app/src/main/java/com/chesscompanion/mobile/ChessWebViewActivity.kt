@@ -56,6 +56,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 
 	companion object {
 		const val EXTRA_START_URL = "start_url"
+		const val EXTRA_SITE_MODE = "site_mode"
 		const val DEFAULT_URL = "https://www.chess.com/play/computer"
 
 		fun normalizeUrl(raw: String?): String? {
@@ -101,6 +102,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 	private var popupDialog: AlertDialog? = null
 	private var popupWebView: WebView? = null
 	private var pendingOverlayColor: String? = null
+	private var siteMode: String = ""
 
 	private val overlayProjectionLauncher =
 		registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -154,6 +156,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 
 		extensionBundleJs = readAsset("content.bundle.min.js") ?: ""
 		localManifestJson = readAsset("manifest.json") ?: localManifestJson
+		siteMode = intent?.getStringExtra(EXTRA_SITE_MODE)?.lowercase().orEmpty()
 
 		nativeEngine = StockfishEngine(
 			context = this,
@@ -177,7 +180,11 @@ class ChessWebViewActivity : AppCompatActivity() {
 					.put("evaluation", result.evaluation)
 					.put("lines", linesArr)
 					.toString()
-				webView.evaluateJavascript("if (window.__ccOnNativeEval) window.__ccOnNativeEval($payload);", null)
+				if (!isFinishing && !isDestroyed) {
+					try {
+						webView.evaluateJavascript("if (window.__ccOnNativeEval) window.__ccOnNativeEval($payload);", null)
+					} catch (_: Throwable) {}
+				}
 			},
 			onError = {},
 		)
@@ -578,8 +585,12 @@ class ChessWebViewActivity : AppCompatActivity() {
 
 	private fun injectExtension() {
 		if (extensionBundleJs.isBlank()) return
+		val currentUrl = webView.url?.lowercase().orEmpty()
+		val resolvedMode = if (siteMode == "chesspoint" || currentUrl.contains("chesspoint")) "chesspoint" else siteMode
+		val quotedMode = JSONObject.quote(resolvedMode)
 		val shim = """
 			(function() {
+				window.__ccSiteMode = $quotedMode;
 				if (window.__ccShimReady) return;
 				window.__ccShimReady = true;
 				window.__ccLocalEngineReady = true;
@@ -634,7 +645,11 @@ class ChessWebViewActivity : AppCompatActivity() {
 				}
 				val escapedId = JSONObject.quote(callbackId)
 				runOnUiThread {
-					webView.evaluateJavascript("window.__ccResolveCb($escapedId, $payloadJson);", null)
+					if (!isFinishing && !isDestroyed) {
+						try {
+							webView.evaluateJavascript("window.__ccResolveCb($escapedId, $payloadJson);", null)
+						} catch (_: Throwable) {}
+					}
 				}
 			}
 		}
@@ -743,6 +758,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 	override fun onPause() {
 		super.onPause()
 		CookieManager.getInstance().flush()
+		nativeEngine?.stop()
 	}
 
 	@Deprecated("Deprecated in Java")

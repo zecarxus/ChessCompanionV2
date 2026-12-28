@@ -99,12 +99,12 @@ class MainActivity : AppCompatActivity() {
 
 		container.addView(
 			modeCard(
-				heading = "3. ChessPoint.org WebView Overlay",
-				body = "Opens ChessPoint.org with native Canvas + Move Timeline detection and both-sides arrows directly inside the browser (plus DOM board support). Screen Overlay below remains available for external native apps.",
-				buttonText = "Open ChessPoint.org Overlay",
+				heading = "3. ChessPoint.org Dedicated Mode (No Overlay Needed)",
+				body = "Purpose-built ChessPoint reader inside the webapp. Reads the bottom Move Timeline + full-page notations at zero lag with Auto / Timeline / Canvas modes and instant arrows — works directly inside the app without turning on System Screen Overlay.",
+				buttonText = "Open ChessPoint.org Mode",
 				accent = false,
 			) {
-				openSite("https://chesspoint.org")
+				openSite("https://chesspoint.org", "chesspoint")
 			},
 		)
 
@@ -270,9 +270,12 @@ class MainActivity : AppCompatActivity() {
 		}
 	}
 
-	private fun openSite(url: String) {
+	private fun openSite(url: String, siteMode: String? = null) {
 		val intent = Intent(this, ChessWebViewActivity::class.java).apply {
 			putExtra(ChessWebViewActivity.EXTRA_START_URL, url)
+			if (!siteMode.isNullOrBlank()) {
+				putExtra(ChessWebViewActivity.EXTRA_SITE_MODE, siteMode)
+			}
 		}
 		startActivity(intent)
 	}

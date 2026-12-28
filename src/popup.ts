@@ -1,7 +1,16 @@
 import { Chess } from "chess.js"
 import copy from "copy-to-clipboard"
 import { areArrowsHidden, clearArrows, hideArrows, renderArrows, showArrows, type ArrowDrawItem } from "./arrows.js"
-import { detectBottomPerspective, getChess, hasCanvasBoard, setCanvasPerspectiveHint } from "./content.js"
+import {
+	detectBottomPerspective,
+	getChess,
+	getChessPointReadMode,
+	getChessPointStatus,
+	hasCanvasBoard,
+	isChessPointActive,
+	setCanvasPerspectiveHint,
+	setChessPointReadMode,
+} from "./content.js"
 import { info, registerColorSyncHandler, recheckTurnNow, setMaxDepth, setMultilines, startEval, stopEval, updateEngine } from "./engine.js"
 import { toast } from "./util.js"
 
@@ -73,6 +82,17 @@ const html = `
 		<div class="cc-slide-container">
 			Max depth: <span id="cc-current-max-depth">∞</span>
 			<input type="range" min="1" max="31" value="31" class="cc-slider" id="cc-max-depth-slider">
+		</div>
+
+		<div id="cc-chesspoint-box" style="display: none; margin-top: 8px; padding: 7px; border-radius: 7px; background: #ece9e1;">
+			<div style="font-size: 11px; font-weight: 600; color: #1f2937; margin-bottom: 4px;">
+				ChessPoint Reader: <span id="cc-cp-source" style="color: #059669;">Idle</span>
+			</div>
+			<div style="display: flex; gap: 4px;">
+				<button type="button" class="cc-button" id="cc-cp-auto" style="flex: 1; font-size: 11px; padding: 4px 2px; margin: 0;">Auto</button>
+				<button type="button" class="cc-button" id="cc-cp-timeline" style="flex: 1; font-size: 11px; padding: 4px 2px; margin: 0;">Timeline</button>
+				<button type="button" class="cc-button" id="cc-cp-canvas" style="flex: 1; font-size: 11px; padding: 4px 2px; margin: 0;">Canvas</button>
+			</div>
 		</div>
 
 		<br />
@@ -716,6 +736,51 @@ export const loadPopup = () => {
 		saveMaxDepth()
 	})
 
+	/* ------------------------ Dedicated ChessPoint Reader --------------------- */
+	const cpBox = document.getElementById("cc-chesspoint-box") as HTMLDivElement | null
+	const cpSourceEl = document.getElementById("cc-cp-source") as HTMLSpanElement | null
+	const cpAutoBtn = document.getElementById("cc-cp-auto") as HTMLButtonElement | null
+	const cpTimelineBtn = document.getElementById("cc-cp-timeline") as HTMLButtonElement | null
+	const cpCanvasBtn = document.getElementById("cc-cp-canvas") as HTMLButtonElement | null
+
+	let lastCpBoxKey = ""
+	const refreshCpModeUi = () => {
+		if (!cpBox) return
+		const show = isChessPointActive()
+		const mode = show ? getChessPointReadMode() : ""
+		const status = show ? getChessPointStatus() : ""
+		const key = `${show ? 1 : 0}|${mode}|${status}`
+		if (key === lastCpBoxKey) return
+		lastCpBoxKey = key
+		cpBox.style.display = show ? "block" : "none"
+		if (!show) return
+		if (cpAutoBtn) styleChoiceBtn(cpAutoBtn, mode === "auto")
+		if (cpTimelineBtn) styleChoiceBtn(cpTimelineBtn, mode === "timeline")
+		if (cpCanvasBtn) styleChoiceBtn(cpCanvasBtn, mode === "canvas")
+		if (cpSourceEl && cpSourceEl.innerText !== status) cpSourceEl.innerText = status
+	}
+
+	cpAutoBtn?.addEventListener("click", () => {
+		setChessPointReadMode("auto")
+		refreshCpModeUi()
+		recheckTurnNow()
+		toast("ChessPoint: Auto (Timeline + Canvas)", "#10b981")
+	})
+	cpTimelineBtn?.addEventListener("click", () => {
+		setChessPointReadMode("timeline")
+		refreshCpModeUi()
+		recheckTurnNow()
+		toast("ChessPoint: Full-page Timeline mode", "#10b981")
+	})
+	cpCanvasBtn?.addEventListener("click", () => {
+		setChessPointReadMode("canvas")
+		refreshCpModeUi()
+		recheckTurnNow()
+		toast("ChessPoint: Canvas pixel mode", "#413931")
+	})
+	refreshCpModeUi()
+	setTimeout(refreshCpModeUi, 800)
+
 	/* ------------------------------ Start button ------------------------------ */
 	const currentBM = document.getElementById("cc-current-bm") as HTMLSpanElement
 	const currentEval = document.getElementById("cc-current-eval") as HTMLSpanElement
@@ -727,10 +792,16 @@ export const loadPopup = () => {
 
 		if (startButton.innerText === "Start hack") {
 			syncFromBoardPerspective()
+			refreshCpModeUi()
 			let chess: Chess
 			try {
 				chess = getChess()
 			} catch {
+				// On ChessPoint, NEVER kick the user out into System Screen Overlay — stay inside the webapp!
+				if (isChessPointActive()) {
+					toast("Open an active ChessPoint game (Move Timeline or board visible), then tap Start.", "#d97706")
+					return
+				}
 				if (hasCanvasBoard()) {
 					const bridge = (window as unknown as {
 						ChessCompanionNative?: {
@@ -759,6 +830,7 @@ export const loadPopup = () => {
 			startButton.innerText = "Stop hack"
 			startButton.style.backgroundColor = activeColor
 			startEval(chess, () => {
+				refreshCpModeUi()
 				if (info.waitingForOpponent) {
 					currentBM.innerText = "Waiting..."
 					currentEval.innerText = info.evaluation || "0"

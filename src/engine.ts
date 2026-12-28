@@ -1,6 +1,6 @@
 import { Chess } from "chess.js"
 import { clearArrows, isArrowsAttached, loadArrows } from "./arrows.js"
-import { getActiveBoardElement, getBoardKey, getChess, getPieceMapSnapshot, isBoardDragging } from "./content.js"
+import { getActiveBoardElement, getBoardKey, getChess, getPieceMapSnapshot, isBoardDragging, isChessPointActive, markChessPointDirty } from "./content.js"
 import { cloudEval } from "./lichess.js"
 import type { Config } from "./types.js"
 import { colorLog } from "./util.js"
@@ -113,10 +113,13 @@ export const info: Info = {
 
 let lastBoardKey = ""
 let lastAnalyzedState = ""
+let lastColorSyncMs = 0
 let prevPlacementMap: Record<string, string> | null = null
 let checker: ReturnType<typeof setInterval> | null = null
 let moveObserver: MutationObserver | null = null
 let checkDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let visibilityBound = false
+let visibilityHandler: (() => void) | null = null
 let analysisActive = false
 
 const inferTurnByPieceDelta = (prevMap: Record<string, string>, nextMap: Record<string, string>): "w" | "b" | null => {
@@ -146,23 +149,18 @@ const inferTurnByPieceDelta = (prevMap: Record<string, string>, nextMap: Record<
 
 const calcEval = (obj: { cp?: number; mate?: number }) => (obj.mate ? `M${obj.mate}` : `${(obj.cp ?? 0) / 100}`)
 
+const fenCore = (fen: string): string => {
+	const parts = fen.split(" ")
+	return parts.length >= 2 ? `${parts[0]} ${parts[1]}` : fen
+}
+
 const scheduleEmit = (force = false) => {
 	const cb = activeCallback
 	if (!cb) return
 	const now = Date.now()
 	if (!force) {
-		if (lastEmitMs === 0 && info.depth < 2 && now - searchStartMs < 25) {
-			if (!emitTimer) {
-				emitTimer = setTimeout(() => {
-					emitTimer = null
-					if (activeCallback && analysisActive && !info.waitingForOpponent) {
-						scheduleEmit(true)
-					}
-				}, 25)
-			}
-			return
-		}
-		if (lastEmitMs !== 0 && now - lastEmitMs < 110) {
+		// Emit depth 1 IMMEDIATELY so arrows snap onto the board with zero artificial lag!
+		if (lastEmitMs !== 0 && now - lastEmitMs < 70) {
 			if (!emitTimer) {
 				emitTimer = setTimeout(() => {
 					emitTimer = null
@@ -171,7 +169,7 @@ const scheduleEmit = (force = false) => {
 						lastEmitDepth = info.depth
 						activeCallback()
 					}
-				}, 110)
+				}, 70)
 			}
 			return
 		}
@@ -314,7 +312,8 @@ const winNativeCb = window as unknown as {
 winNativeCb.__ccOnNativeEval = (payload) => {
 	if (!analysisActive || info.waitingForOpponent) return
 	if (!payload || payload.searchId !== currentSearchId) return
-	if (payload.fen && info.game && payload.fen !== info.game.fen()) return
+	// Compare piece placement + side-to-move so fullmove/halfmove differences never drop arrows!
+	if (payload.fen && info.game && fenCore(payload.fen) !== fenCore(info.game.fen())) return
 	clearWorkerStallTimer()
 	if (payload.depth > info.depth) info.depth = payload.depth
 	info.cloud = false
@@ -363,8 +362,7 @@ const createWorker = (workerPath: string | null) => {
 		enginePathLoaded = workerPath
 		attachWorkerHandlers(w)
 		w.postMessage("uci")
-		// On strict-CSP sites (e.g. Lichess / ChessPoint), WASM workers may silently fail without firing onerror.
-		// Auto-fallback to ASM or Android native Stockfish if the worker does not respond within 2.5 seconds.
+		// Auto-fallback to ASM or Android native Stockfish only if the worker genuinely fails to boot within 4.5s.
 		workerInitTimer = setTimeout(() => {
 			if (!workerReady && engine === w) {
 				if (localAsmEngine && workerPath !== localAsmEngine) {
@@ -374,7 +372,7 @@ const createWorker = (workerPath: string | null) => {
 					recoverStalledWorker(s.searchId, s.fen, s.turn, s.multiPv, s.maxDepth)
 				}
 			}
-		}, 2500)
+		}, 4500)
 	} catch {
 		if (localAsmEngine && workerPath !== localAsmEngine) {
 			createWorker(localAsmEngine)
@@ -399,7 +397,7 @@ let pointerCheckHandler: (() => void) | null = null
 
 const ensureWatchers = (callback: () => unknown) => {
 	const checkBoardChange = () => {
-		if (!analysisActive) return
+		if (!analysisActive || document.hidden) return
 		if (isBoardDragging()) return
 		const activeBoard = getActiveBoardElement()
 		if (activeBoard && !isArrowsAttached(activeBoard)) {
@@ -410,31 +408,39 @@ const ensureWatchers = (callback: () => unknown) => {
 				// Ignore transient board remount
 			}
 		}
-		colorSyncHandler?.()
+		const now = Date.now()
+		const cpActive = isChessPointActive()
+		if (!cpActive || now - lastColorSyncMs >= 1200) {
+			lastColorSyncMs = now
+			colorSyncHandler?.()
+		}
 		const curKey = getBoardKey()
 		if (curKey && curKey !== lastBoardKey) {
 			try {
 				let nextChess = getChess()
-				const nextMap = getPieceMapSnapshot()
-				if (prevPlacementMap && Object.keys(nextMap).length > 0) {
-					const deltaTurn = inferTurnByPieceDelta(prevPlacementMap, nextMap)
-					if (deltaTurn && nextChess.turn() !== deltaTurn) {
-						const parts = nextChess.fen().split(" ")
-						if (parts.length >= 2) {
-							parts[1] = deltaTurn
-							try {
-								const fixed = new Chess()
-								fixed.load(parts.join(" "))
-								nextChess = fixed
-							} catch {
-								// Keep original if opposite turn is illegal (e.g. opponent in check)
+				if (!cpActive) {
+					const nextMap = getPieceMapSnapshot()
+					if (prevPlacementMap && Object.keys(nextMap).length > 0) {
+						const deltaTurn = inferTurnByPieceDelta(prevPlacementMap, nextMap)
+						if (deltaTurn && nextChess.turn() !== deltaTurn) {
+							const parts = nextChess.fen().split(" ")
+							if (parts.length >= 2) {
+								parts[1] = deltaTurn
+								try {
+									const fixed = new Chess()
+									fixed.load(parts.join(" "))
+									nextChess = fixed
+								} catch {
+									// Keep original if opposite turn is illegal (e.g. opponent in check)
+								}
 							}
 						}
 					}
+					if (Object.keys(nextMap).length > 0) prevPlacementMap = nextMap
 				}
-				if (Object.keys(nextMap).length > 0) prevPlacementMap = nextMap
 				// Commit lastBoardKey ONLY after getChess() succeeds so transient animations never freeze the loop!
 				lastBoardKey = curKey
+				lastColorSyncMs = now
 				colorSyncHandler?.()
 				startEval(nextChess, callback)
 			} catch {
@@ -444,37 +450,71 @@ const ensureWatchers = (callback: () => unknown) => {
 	}
 
 	const triggerFastCheck = () => {
-		if (checkDebounceTimer) return
+		if (checkDebounceTimer || document.hidden) return
+		const delay = isChessPointActive() ? 110 : 45
 		checkDebounceTimer = setTimeout(() => {
 			checkDebounceTimer = null
 			checkBoardChange()
-		}, 35)
+		}, delay)
 	}
 
 	if (checker) clearInterval(checker)
-	checker = setInterval(checkBoardChange, 85)
+	checker = setInterval(checkBoardChange, isChessPointActive() ? 150 : 110)
 
 	if (!pointerCheckBound) {
 		pointerCheckBound = true
 		pointerCheckHandler = () => {
-			if (analysisActive) triggerFastCheck()
+			if (analysisActive && !document.hidden) {
+				markChessPointDirty()
+				triggerFastCheck()
+			}
 		}
 		document.addEventListener("pointerup", pointerCheckHandler, { passive: true, capture: true })
 		document.addEventListener("touchend", pointerCheckHandler, { passive: true, capture: true })
 	}
 
+	if (!visibilityBound) {
+		visibilityBound = true
+		visibilityHandler = () => {
+			if (document.hidden) {
+				clearWorkerStallTimer()
+				getNativeBridge()?.stopNativeAnalysis?.()
+				try {
+					engine?.postMessage("stop")
+				} catch {
+					// ignore
+				}
+			} else if (analysisActive) {
+				markChessPointDirty()
+				lastBoardKey = ""
+				lastAnalyzedState = ""
+				triggerFastCheck()
+			}
+		}
+		document.addEventListener("visibilitychange", visibilityHandler)
+	}
+
 	if (!moveObserver) {
 		moveObserver = new MutationObserver((mutations) => {
+			if (document.hidden) return
+			const cpActive = isChessPointActive()
 			let relevant = false
 			for (const m of mutations) {
 				const t = m.target
 				if (t instanceof Element && (t.closest("#cc-parent") || t.tagName === "svg" || t.tagName === "line" || t.tagName === "rect")) {
 					continue
 				}
+				// On ChessPoint, ignore pure style/class clock/animation ticks so caches stay hot on mobile CPUs.
+				if (cpActive && m.type === "attributes") {
+					continue
+				}
 				relevant = true
 				break
 			}
-			if (relevant) triggerFastCheck()
+			if (relevant) {
+				markChessPointDirty()
+				triggerFastCheck()
+			}
 		})
 		// Observe DOM children, text updates (Move Timeline pills), class, style, and data-piece.
 		moveObserver.observe(document.body, {
@@ -503,6 +543,11 @@ const stopWatchers = () => {
 		document.removeEventListener("touchend", pointerCheckHandler, true)
 		pointerCheckBound = false
 		pointerCheckHandler = null
+	}
+	if (visibilityBound && visibilityHandler) {
+		document.removeEventListener("visibilitychange", visibilityHandler)
+		visibilityBound = false
+		visibilityHandler = null
 	}
 	if (moveObserver) {
 		moveObserver.disconnect()
@@ -549,7 +594,7 @@ export const startEval = async (chess: Chess, callback: () => unknown, forceRest
 	info.lines = makeDefaultLines()
 	info.isOpponentTurn = isOppTurn
 	lastBoardKey = getBoardKey()
-	if (!prevPlacementMap) prevPlacementMap = getPieceMapSnapshot()
+	if (!prevPlacementMap && !isChessPointActive()) prevPlacementMap = getPieceMapSnapshot()
 	ensureWatchers(callback)
 
 	// Immediately clear old boxes/arrows the moment a move happens.
@@ -573,8 +618,26 @@ export const startEval = async (chess: Chess, callback: () => unknown, forceRest
 
 	info.waitingForOpponent = false
 
+	// Never launch Stockfish on a checkmate/stalemate/draw position (prevents infinite stall retries!)
+	if (chess.isGameOver()) {
+		activeSearchId = 0
+		pendingSearch = null
+		clearWorkerStallTimer()
+		getNativeBridge()?.stopNativeAnalysis?.()
+		try {
+			engine?.postMessage("stop")
+		} catch {
+			// ignore
+		}
+		info.evaluation = chess.isCheckmate() ? (chess.turn() === "w" ? "M-0" : "M0") : "0.00"
+		info.depth = 0
+		info.waitingForOpponent = false
+		scheduleEmit(true)
+		return
+	}
+
 	// Prefer Android's isolated 1x1 Stockfish WebView when present (immune to site CSP & never throttled),
-	// falling back to local Web Worker on desktop/extension, with a stall recovery watchdog on every move.
+	// falling back to local Web Worker on desktop/extension, with a calm bounded recovery watchdog.
 	const wanted = desiredPath()
 	clearWorkerStallTimer()
 	if (preferNativeEngine || !wanted) {
@@ -583,7 +646,7 @@ export const startEval = async (chess: Chess, callback: () => unknown, forceRest
 			if (info.depth === 0 && analysisActive && searchId === currentSearchId && !info.waitingForOpponent) {
 				runNativeEval(searchId, fen, chess.turn(), targetLines, targetDepth)
 			}
-		}, 1400)
+		}, 5500)
 	} else {
 		pendingSearch = { searchId, fen, turn: chess.turn(), multiPv: targetLines, maxDepth: targetDepth }
 		if (!engine || enginePathLoaded !== wanted) {
@@ -597,7 +660,7 @@ export const startEval = async (chess: Chess, callback: () => unknown, forceRest
 			if (info.depth === 0 && analysisActive && searchId === currentSearchId && !info.waitingForOpponent) {
 				recoverStalledWorker(searchId, fen, chess.turn(), targetLines, targetDepth)
 			}
-		}, 1200)
+		}, 4500)
 	}
 
 	// Race Lichess cloud eval in parallel — never block local Stockfish!
@@ -605,7 +668,8 @@ export const startEval = async (chess: Chess, callback: () => unknown, forceRest
 	if (!analysisActive || searchId !== currentSearchId || info.waitingForOpponent) return
 
 	if (cloud && cloud.pvs.length > 0 && (targetDepth === -1 || cloud.depth <= targetDepth)) {
-		if (cloud.depth >= info.depth || (!engine && !preferNativeEngine)) {
+		const hasNoLocalLines = info.lines[0].moves.length === 0
+		if (hasNoLocalLines || cloud.depth >= info.depth || (!engine && !preferNativeEngine)) {
 			activeSearchId = 0
 			pendingSearch = null
 			clearWorkerStallTimer()

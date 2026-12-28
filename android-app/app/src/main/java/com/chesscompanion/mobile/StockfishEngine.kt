@@ -60,10 +60,14 @@ class StockfishEngine(
 			var searchStartMs = 0;
 			var readyWatchdog = null;
 			var stallWatchdog = null;
+			var emitTimer = null;
+			var wasmFailed = false;
+			var stallRetries = 0;
 
 			function clearWatchdogs() {
 				if (readyWatchdog) { clearTimeout(readyWatchdog); readyWatchdog = null; }
 				if (stallWatchdog) { clearTimeout(stallWatchdog); stallWatchdog = null; }
+				if (emitTimer) { clearTimeout(emitTimer); emitTimer = null; }
 			}
 
 			function formatEval(cp, mate) {
@@ -98,18 +102,14 @@ class StockfishEngine(
 				return { multipv: multipv, depth: depth, cp: cp, mate: mate, pv: pv };
 			}
 
-			function emitUpdate(force) {
-				var now = Date.now();
-				if (!force) {
-					if (lastEmitMs === 0 && maxSeenDepth < 2 && (now - searchStartMs) < 25) return;
-					if (lastEmitMs !== 0 && (now - lastEmitMs) < 105) return;
-				}
+			function flushEmit() {
+				emitTimer = null;
 				var arr = Object.keys(linesMap)
 					.map(function(k) { return linesMap[k]; })
 					.sort(function(a, b) { return a.multipv - b.multipv; });
 				var top = arr[0];
 				if (!top) return;
-				lastEmitMs = now;
+				lastEmitMs = Date.now();
 				lastEmitDepth = maxSeenDepth;
 				window.StockfishBridge.onEvalUpdate(JSON.stringify({
 					searchId: activeSearchId,
@@ -121,6 +121,18 @@ class StockfishEngine(
 					source: workerSource,
 					lines: arr
 				}));
+			}
+
+			function emitUpdate(force) {
+				var now = Date.now();
+				if (!force && lastEmitMs !== 0 && (now - lastEmitMs) < 70) {
+					if (!emitTimer) {
+						emitTimer = setTimeout(flushEmit, 75);
+					}
+					return;
+				}
+				if (emitTimer) { clearTimeout(emitTimer); emitTimer = null; }
+				flushEmit();
 			}
 
 			var activeClientTag = 0;
@@ -154,10 +166,19 @@ class StockfishEngine(
 				}
 				stallWatchdog = setTimeout(function() {
 					if (activeSearchId === s.searchId && maxSeenDepth === 0) {
-						pendingSearch = s;
-						createWorker(workerSource === "wasm" ? "asm" : workerSource);
+						// Never loop infinitely restarting ASM on slow mobile CPUs!
+						if (workerSource === "wasm" && !wasmFailed) {
+							wasmFailed = true;
+							stallRetries = 0;
+							pendingSearch = s;
+							createWorker("asm");
+						} else if (stallRetries < 1) {
+							stallRetries++;
+							pendingSearch = s;
+							createWorker(workerSource);
+						}
 					}
-				}, 1500);
+				}, 5000);
 			}
 
 			function createWorker(desiredSource) {
@@ -238,9 +259,15 @@ class StockfishEngine(
 				worker.postMessage("uci");
 				readyWatchdog = setTimeout(function() {
 					if (!workerReady && pendingSearch) {
-						createWorker(desiredSource === "wasm" ? "asm" : "asm");
+						if (desiredSource === "wasm" && !wasmFailed) {
+							wasmFailed = true;
+							createWorker("asm");
+						} else if (stallRetries < 1) {
+							stallRetries++;
+							createWorker("asm");
+						}
 					}
-				}, 1800);
+				}, desiredSource === "wasm" ? 4500 : 4000);
 			}
 
 			window.ccStop = function() {
@@ -274,13 +301,14 @@ class StockfishEngine(
 					maxDepth: maxDepth
 				};
 
-				var desiredSource = (engineMode === "Single" && typeof WebAssembly === "object") ? "wasm" : "asm";
+				stallRetries = 0;
+				var desiredSource = (engineMode === "Single" && !wasmFailed && typeof WebAssembly === "object") ? "wasm" : "asm";
 				if (!worker || workerSource !== desiredSource) {
 					createWorker(desiredSource);
 					return;
 				}
 
-				// Reuse existing worker cleanly; auto-restart if readyok doesn't return within 750ms.
+				// Reuse existing worker cleanly; auto-restart only if readyok doesn't return within 3000ms.
 				try {
 					activeSearchId = 0;
 					workerReady = false;
@@ -290,7 +318,7 @@ class StockfishEngine(
 						if (currentSearchId === searchId && pendingSearch) {
 							createWorker(desiredSource);
 						}
-					}, 750);
+					}, 3000);
 				} catch (e) {
 					createWorker(desiredSource);
 				}

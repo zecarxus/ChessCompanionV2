@@ -134,15 +134,15 @@ export const detectCanvasInnerGrid = (data: Uint8ClampedArray, w: number, h: num
 	let bestRect = fallback
 	let bestScore = baseScore
 
-	// Test symmetric & slightly asymmetric outer border trims up to 4.5% of canvas dimension
-	const maxPad = Math.max(2, Math.floor(Math.min(w, h) * 0.045))
-	const step = Math.max(1, Math.floor(maxPad / 6))
+	// Test symmetric border trims up to 5% of canvas dimension (step=1 on 128px snapshots catches exact 2px/4px borders)
+	const maxPad = Math.max(2, Math.floor(Math.min(w, h) * 0.05))
+	const step = w <= 160 ? 1 : Math.max(1, Math.floor(maxPad / 6))
 	for (let pad = step; pad <= maxPad; pad += step) {
 		const sw = w - pad * 2
 		const sh = h - pad * 2
 		if (sw < 64 || sh < 64) continue
 		const sc = scoreRect(pad, pad, sw, sh)
-		if (sc > bestScore * 1.03) {
+		if (sc > bestScore * 1.015) {
 			bestScore = sc
 			bestRect = { left: pad, top: pad, width: sw, height: sh }
 		}
@@ -232,6 +232,7 @@ export const analyzeCanvasPixels = (
 	w: number,
 	h: number,
 	cachedGridRect?: CanvasGridRect | null,
+	includeDescriptors = true,
 ): CanvasBoardSample => {
 	const gridRect = cachedGridRect ?? detectCanvasInnerGrid(data, w, h)
 	const cellW = gridRect.width / 8
@@ -378,7 +379,9 @@ export const analyzeCanvasPixels = (
 						  (whiteRatio >= 0.12 && darkRatio < 0.35)
 
 				visWhite[idx] = isWhite
-				visDescriptors[idx] = extractDescriptor(data, w, h, sqLeft, sqTop, cellW, cellH, bgR, bgG, bgB, bgLuma)
+				if (includeDescriptors) {
+					visDescriptors[idx] = extractDescriptor(data, w, h, sqLeft, sqTop, cellW, cellH, bgR, bgG, bgB, bgLuma)
+				}
 				sigChars.push(isWhite ? "W" : "B")
 			} else {
 				visWhite[idx] = false
@@ -537,9 +540,9 @@ const isStartingLayout = (sample: CanvasBoardSample): "White" | "Black" | null =
 			}
 		}
 	}
-	if (topOcc < 15 || botOcc < 15) return null
-	if (botWhite >= 15 && topWhite <= 1) return "White"
-	if (topWhite >= 15 && botWhite <= 1) return "Black"
+	if (topOcc < 14 || botOcc < 14) return null
+	if (botWhite >= botOcc - 1 && topWhite <= 1) return "White"
+	if (topWhite >= topOcc - 1 && botWhite <= 1) return "Black"
 	return null
 }
 
@@ -686,6 +689,13 @@ export class CanvasBoardTracker {
 	private offCanvas: HTMLCanvasElement | null = null
 	private offCtx: CanvasRenderingContext2D | null = null
 	private lastNormRect: CanvasNormRect = { rx: 0, ry: 0, rw: 1, rh: 1 }
+	private lastTimelineSig = ""
+	private lastReconstructSig = ""
+	private lastTemplateSaveMs = 0
+	private templatesDirty = false
+	private lastResult: CanvasTrackerResult | null = null
+	private lastRawHash = 0
+	private hasRawHash = false
 
 	constructor(host = "default") {
 		this.host = host
@@ -730,19 +740,20 @@ export class CanvasBoardTracker {
 		const ch = canvas.height
 		if (cw < 64 || ch < 64) return null
 		try {
-			// Normalize into a crisp 256x256 offscreen 2D buffer (works for both 2D & WebGL canvases and avoids slow GPU readback).
+			// Normalize into a lean 128x128 offscreen 2D buffer (4x fewer pixels than 256x256 -> drastically faster on phones!).
+			const sz = 128
 			const doc = canvas.ownerDocument ?? document
 			if (!this.offCanvas) {
 				this.offCanvas = doc.createElement("canvas")
-				this.offCanvas.width = 256
-				this.offCanvas.height = 256
+				this.offCanvas.width = sz
+				this.offCanvas.height = sz
 				this.offCtx = this.offCanvas.getContext("2d", { willReadFrequently: true })
 			}
 			if (this.offCtx) {
-				this.offCtx.clearRect(0, 0, 256, 256)
-				this.offCtx.drawImage(canvas, 0, 0, 256, 256)
-				const img = this.offCtx.getImageData(0, 0, 256, 256)
-				return { data: img.data, w: 256, h: 256 }
+				this.offCtx.clearRect(0, 0, sz, sz)
+				this.offCtx.drawImage(canvas, 0, 0, sz, sz)
+				const img = this.offCtx.getImageData(0, 0, sz, sz)
+				return { data: img.data, w: sz, h: sz }
 			}
 		} catch {
 			// Fall back to direct 2D context read below
@@ -781,7 +792,7 @@ export class CanvasBoardTracker {
 					this.templates.pieces[key] = new Float32Array(desc)
 					this.templates.samplesPerPiece[key] = 1
 					updated = true
-				} else if (count < 24) {
+				} else if (count < 10) {
 					const weight = 1 / (count + 1)
 					const inv = 1 - weight
 					for (let i = 0; i < DESC_LEN; i++) {
@@ -793,13 +804,24 @@ export class CanvasBoardTracker {
 			}
 		}
 		if (updated) {
-			try {
-				if (typeof localStorage !== "undefined") {
-					localStorage.setItem(STORAGE_PREFIX + this.host, serializeTemplates(this.templates))
-				}
-			} catch {
-				// Ignore private-mode storage limits
+			this.templatesDirty = true
+			const now = Date.now()
+			if (now - this.lastTemplateSaveMs >= 2500) {
+				this.flushTemplates()
 			}
+		}
+	}
+
+	private flushTemplates() {
+		if (!this.templatesDirty || !this.templates) return
+		this.templatesDirty = false
+		this.lastTemplateSaveMs = Date.now()
+		try {
+			if (typeof localStorage !== "undefined") {
+				localStorage.setItem(STORAGE_PREFIX + this.host, serializeTemplates(this.templates))
+			}
+		} catch {
+			// Ignore private-mode storage limits
 		}
 	}
 
@@ -826,13 +848,8 @@ export class CanvasBoardTracker {
 			this.templates.pieces[key] = vec
 			this.templates.samplesPerPiece[key] = n
 		}
-		try {
-			if (typeof localStorage !== "undefined") {
-				localStorage.setItem(STORAGE_PREFIX + this.host, serializeTemplates(this.templates))
-			}
-		} catch {
-			// Ignore storage quota errors
-		}
+		this.templatesDirty = true
+		this.flushTemplates()
 	}
 
 	private findMatchingPlySequence(
@@ -872,27 +889,43 @@ export class CanvasBoardTracker {
 		}
 
 		const targetMismatches = collectMismatchSquares(startChess)
+		const safeMaxDepth = Math.min(maxDepth, 2)
+		const deadlineMs = Date.now() + 45
+		let visitedNodes = 0
+		const MAX_NODES = 360
 
-		// Helper DFS up to depth 1..maxDepth prioritized by touched mismatched squares
-		const dfs = (ch: Chess, depthLeft: number, totalPlies: number): string | null => {
+		const rankMoves = <T extends { from: string; to: string }>(moves: T[]): T[] => {
+			const both: T[] = []
+			const one: T[] = []
+			for (const m of moves) {
+				const f = targetMismatches.has(m.from)
+				const t = targetMismatches.has(m.to)
+				if (f && t) both.push(m)
+				else if (f || t) one.push(m)
+			}
+			return both.concat(one)
+		}
+
+		// Bounded DFS up to 2 plies prioritized by (both from&to changed) -> (one changed)
+		const dfs = (ch: Chess, depthLeft: number): string | null => {
+			if (visitedNodes >= MAX_NODES || Date.now() >= deadlineMs) return null
 			const moves = ch.moves({ verbose: true })
-			const prioritized =
-				depthLeft === 1 || totalPlies >= 3
-					? moves.filter((m) => targetMismatches.has(m.from) || targetMismatches.has(m.to))
-					: moves
-			const list = (prioritized.length > 0 ? prioritized : moves).slice(0, totalPlies >= 3 ? 20 : 48)
+			const ranked = rankMoves(moves)
+			const list = (ranked.length > 0 ? ranked : moves).slice(0, depthLeft === 1 ? 24 : 16)
 
 			for (const mv of list) {
+				if (visitedNodes >= MAX_NODES || Date.now() >= deadlineMs) return null
 				if (mv.promotion && mv.promotion !== "q") continue
 				const applied = ch.move(mv)
 				if (!applied) continue
+				visitedNodes++
 				if (depthLeft === 1) {
 					const sc = scoreBoardMatch(sample, ch, perspective)
 					if (sc.occMismatch === 0 && sc.colorMismatch === 0) {
 						return ch.fen()
 					}
 				} else {
-					const found = dfs(ch, depthLeft - 1, totalPlies)
+					const found = dfs(ch, depthLeft - 1)
 					if (found) return found
 				}
 				ch.undo()
@@ -900,28 +933,27 @@ export class CanvasBoardTracker {
 			return null
 		}
 
-		for (let d = 1; d <= maxDepth; d++) {
+		for (let d = 1; d <= safeMaxDepth; d++) {
+			if (visitedNodes >= MAX_NODES || Date.now() >= deadlineMs) break
 			const clone = new Chess()
 			clone.load(baseFen)
-			const foundFen = dfs(clone, d, d)
+			const foundFen = dfs(clone, d)
 			if (foundFen) return { fen: foundFen, plies: d }
 		}
 
-		// Allow 1 noisy color square fallback only on 1-ply / 2-ply exact occupancy matches
-		for (const d of [1, 2]) {
+		// Allow 1 noisy color square fallback only on 1-ply exact occupancy matches
+		if (Date.now() < deadlineMs) {
 			const clone = new Chess()
 			clone.load(baseFen)
 			const moves = clone.moves({ verbose: true })
-			if (d === 1) {
-				for (const mv of moves) {
-					if (mv.promotion && mv.promotion !== "q") continue
-					clone.move(mv)
-					const sc = scoreBoardMatch(sample, clone, perspective)
-					if (sc.occMismatch === 0 && sc.colorMismatch <= 1) {
-						return { fen: clone.fen(), plies: 1 }
-					}
-					clone.undo()
+			for (const mv of moves) {
+				if (mv.promotion && mv.promotion !== "q") continue
+				clone.move(mv)
+				const sc = scoreBoardMatch(sample, clone, perspective)
+				if (sc.occMismatch === 0 && sc.colorMismatch <= 1) {
+					return { fen: clone.fen(), plies: 1 }
 				}
+				clone.undo()
 			}
 		}
 
@@ -1176,13 +1208,118 @@ export class CanvasBoardTracker {
 		timelineHint?: { fen: string; moveCount: number; turn: Color } | null,
 		requireStability = true,
 	): CanvasTrackerResult | null {
+		const tlSig = timelineHint ? `${timelineHint.moveCount}|${timelineHint.fen}` : ""
+
+		// Compute ultra-cheap 128-point RGB hash (center + corner per square, ~0.01ms) to skip identical frames
+		// while catching highlights, red check borders, and hollow piece edges!
+		let rawHash = 2166136261
+		const stepY = Math.max(1, (h / 8) | 0)
+		const stepX = Math.max(1, (w / 8) | 0)
+		const cOffY = Math.max(1, (stepY / 5) | 0)
+		const cOffX = Math.max(1, (stepX / 5) | 0)
+		for (let gy = 0; gy < 8; gy++) {
+			const py = Math.min(h - 1, gy * stepY + (stepY >> 1))
+			const cy = Math.min(h - 1, gy * stepY + cOffY)
+			for (let gx = 0; gx < 8; gx++) {
+				const px = Math.min(w - 1, gx * stepX + (stepX >> 1))
+				const cx = Math.min(w - 1, gx * stepX + cOffX)
+				const off = (py * w + px) * 4
+				rawHash = Math.imul(rawHash ^ data[off], 16777619)
+				rawHash = Math.imul(rawHash ^ data[off + 1], 16777619)
+				rawHash = Math.imul(rawHash ^ data[off + 2], 16777619)
+				const off2 = (cy * w + cx) * 4
+				rawHash = Math.imul(rawHash ^ data[off2], 16777619)
+				rawHash = Math.imul(rawHash ^ data[off2 + 1], 16777619)
+				rawHash = Math.imul(rawHash ^ data[off2 + 2], 16777619)
+			}
+		}
+		if (
+			this.hasRawHash &&
+			rawHash === this.lastRawHash &&
+			this.lastResult &&
+			tlSig === this.lastTimelineSig
+		) {
+			return this.lastResult
+		}
+		this.lastRawHash = rawHash
+		this.hasRawHash = true
+
 		const dimKey = `${w}x${h}`
 		if (dimKey !== this.cachedDimKey) {
 			this.cachedGridRect = detectCanvasInnerGrid(data, w, h)
 			this.cachedDimKey = dimKey
 		}
-		const sample = analyzeCanvasPixels(data, w, h, this.cachedGridRect)
+		// Skip expensive 16x16 piece descriptors on normal frames — only compute when needed for learning/reconstruction!
+		const sample = analyzeCanvasPixels(data, w, h, this.cachedGridRect, false)
 		this.lastNormRect = sample.normRect
+
+		// 0. Instant fast-path when neither canvas pixels nor timeline changed
+		if (
+			this.lastResult &&
+			sample.visSig === this.lastCommittedVisSig &&
+			tlSig === this.lastTimelineSig
+		) {
+			return {
+				...this.lastResult,
+				normRect: sample.normRect,
+			}
+		}
+
+		// Lazily compute full descriptors only when we actually hit Start learning or fallback Reconstruction
+		const getFullSample = (): CanvasBoardSample => {
+			if (sample.visDescriptors.some((d) => d !== null)) return sample
+			return analyzeCanvasPixels(data, w, h, this.cachedGridRect, true)
+		}
+
+		// 1. If Move Timeline gave a candidate FEN, validate loosely against live <canvas> occupancy
+		//    (tolerates red check borders, cyan legal dots, drag/animation noise without ever stalling!)
+		if (timelineHint) {
+			try {
+				const tlChess = new Chess()
+				tlChess.load(timelineHint.fen)
+				// Also test flipped perspective in case user started playing Black
+				const curSc = scoreBoardMatch(sample, tlChess, this.perspective)
+				const altPersp: "White" | "Black" = this.perspective === "White" ? "Black" : "White"
+				const altSc = scoreBoardMatch(sample, tlChess, altPersp)
+				const bestPersp =
+					altSc.occMismatch + altSc.colorMismatch + 2 < curSc.occMismatch + curSc.colorMismatch
+						? altPersp
+						: this.perspective
+				const sc = bestPersp === this.perspective ? curSc : altSc
+				if (sc.occMismatch <= 4 || (sc.occMismatch <= 6 && sc.colorMismatch <= 2)) {
+					this.perspective = bestPersp
+					this.chess = tlChess
+					this.moveCount = timelineHint.moveCount
+					this.pushHistoryFen(tlChess.fen())
+					if (
+						sc.occMismatch === 0 &&
+						sc.colorMismatch === 0 &&
+						tlSig !== this.lastTimelineSig &&
+						(this.moveCount <= 10 || !this.templates || Object.keys(this.templates.pieces).length < 10)
+					) {
+						this.learnTemplatesFromPosition(getFullSample(), tlChess, this.perspective)
+					}
+					this.lastCommittedVisSig = sample.visSig
+					this.lastTimelineSig = tlSig
+					this.lastReconstructSig = ""
+					this.prevSample = sample
+					const fen = tlChess.fen()
+					const res: CanvasTrackerResult = {
+						chess: tlChess,
+						fen,
+						moveCount: this.moveCount,
+						perspective: this.perspective,
+						normRect: sample.normRect,
+						source: "canvas_timeline",
+						sig: `canvas|${this.moveCount}|${fen}`,
+					}
+					this.lastResult = res
+					return res
+				}
+			} catch {
+				// Ignore invalid timeline FEN
+			}
+		}
 
 		if (requireStability) {
 			if (sample.visSig === this.pendingVisSig) {
@@ -1191,16 +1328,11 @@ export class CanvasBoardTracker {
 				this.pendingVisSig = sample.visSig
 				this.pendingStableFrames = 1
 			}
-			// Require 2 identical frames (~75ms) on board changes, or emit immediately if nothing changed and we have state
-			if (this.pendingStableFrames < 2 && this.lastCommittedVisSig !== "") {
+			// Require 2 matching frames (~85ms) only for pure pixel moves (never delays Move Timeline!)
+			if (this.pendingStableFrames < 2 && this.lastCommittedVisSig !== "" && this.lastResult) {
 				return {
-					chess: new Chess(this.chess.fen()),
-					fen: this.chess.fen(),
-					moveCount: this.moveCount,
-					perspective: this.perspective,
+					...this.lastResult,
 					normRect: sample.normRect,
-					source: "canvas_track",
-					sig: `canvas|${this.moveCount}|${this.chess.fen()}`,
 				}
 			}
 		}
@@ -1209,14 +1341,18 @@ export class CanvasBoardTracker {
 		const startOrient = isStartingLayout(sample)
 		if (startOrient) {
 			this.perspective = startOrient
-			this.learnStartTemplates(sample, startOrient)
+			if (this.lastCommittedVisSig !== sample.visSig || this.moveCount !== 0) {
+				this.learnStartTemplates(getFullSample(), startOrient)
+			}
 			this.chess = new Chess()
 			this.fenHistory = [this.chess.fen()]
 			this.moveCount = 0
 			this.lastCommittedVisSig = sample.visSig
+			this.lastTimelineSig = tlSig
+			this.lastReconstructSig = ""
 			this.prevSample = sample
 			const fen = this.chess.fen()
-			return {
+			const res: CanvasTrackerResult = {
 				chess: new Chess(fen),
 				fen,
 				moveCount: 0,
@@ -1225,6 +1361,8 @@ export class CanvasBoardTracker {
 				source: "canvas_track",
 				sig: `canvas|0|${fen}`,
 			}
+			this.lastResult = res
+			return res
 		}
 
 		const detectedOrient = detectBottomPerspectiveFromSample(sample)
@@ -1239,44 +1377,19 @@ export class CanvasBoardTracker {
 			}
 		}
 
-		// 1. If Move Timeline gave a candidate FEN, accept it ONLY IF it matches live <canvas> occupancy cleanly!
-		if (timelineHint) {
-			try {
-				const tlChess = new Chess()
-				tlChess.load(timelineHint.fen)
-				const sc = scoreBoardMatch(sample, tlChess, this.perspective)
-				if (sc.occMismatch === 0 && sc.colorMismatch <= 1) {
-					this.chess = tlChess
-					this.moveCount = Math.max(this.moveCount, timelineHint.moveCount)
-					this.pushHistoryFen(tlChess.fen())
-					this.learnTemplatesFromPosition(sample, tlChess, this.perspective)
-					this.lastCommittedVisSig = sample.visSig
-					this.prevSample = sample
-					const fen = tlChess.fen()
-					return {
-						chess: tlChess,
-						fen,
-						moveCount: this.moveCount,
-						perspective: this.perspective,
-						normRect: sample.normRect,
-						source: "canvas_timeline",
-						sig: `canvas|${this.moveCount}|${fen}`,
-					}
-				}
-			} catch {
-				// Ignore invalid timeline FEN
-			}
-		}
-
 		// 2. Check if our already-tracked chess position matches the live canvas pixels
 		const curScore = scoreBoardMatch(sample, this.chess, this.perspective)
 		if (curScore.occMismatch === 0 && curScore.colorMismatch === 0) {
 			this.pushHistoryFen(this.chess.fen())
-			this.learnTemplatesFromPosition(sample, this.chess, this.perspective)
+			if (this.lastCommittedVisSig !== sample.visSig) {
+				this.learnTemplatesFromPosition(getFullSample(), this.chess, this.perspective)
+			}
 			this.lastCommittedVisSig = sample.visSig
+			this.lastTimelineSig = tlSig
+			this.lastReconstructSig = ""
 			this.prevSample = sample
 			const fen = this.chess.fen()
-			return {
+			const res: CanvasTrackerResult = {
 				chess: new Chess(fen),
 				fen,
 				moveCount: this.moveCount,
@@ -1285,21 +1398,27 @@ export class CanvasBoardTracker {
 				source: "canvas_track",
 				sig: `canvas|${this.moveCount}|${fen}`,
 			}
+			this.lastResult = res
+			return res
 		}
 
-		// 3. Try 1..3 ply legal bridge from current tracked position
-		const bridged = this.findMatchingPlySequence(this.chess.fen(), sample, this.perspective, 3)
+		// 3. Try bounded 1..2 ply legal bridge from current tracked position
+		const bridged = this.findMatchingPlySequence(this.chess.fen(), sample, this.perspective, 2)
 		if (bridged) {
 			const nextChess = new Chess()
 			nextChess.load(bridged.fen)
 			this.chess = nextChess
 			this.moveCount += bridged.plies
 			this.pushHistoryFen(nextChess.fen())
-			this.learnTemplatesFromPosition(sample, nextChess, this.perspective)
+			if (this.moveCount <= 12) {
+				this.learnTemplatesFromPosition(getFullSample(), nextChess, this.perspective)
+			}
 			this.lastCommittedVisSig = sample.visSig
+			this.lastTimelineSig = tlSig
+			this.lastReconstructSig = ""
 			this.prevSample = sample
 			const fen = nextChess.fen()
-			return {
+			const res: CanvasTrackerResult = {
 				chess: nextChess,
 				fen,
 				moveCount: this.moveCount,
@@ -1308,14 +1427,16 @@ export class CanvasBoardTracker {
 				source: "canvas_track",
 				sig: `canvas|${this.moveCount}|${fen}`,
 			}
+			this.lastResult = res
+			return res
 		}
 
-		// 3b. Self-heal by rolling back 1..4 recent tracked positions + replaying 1..2 plies
+		// 3b. Self-heal by rolling back 1..2 recent tracked positions + replaying 1 ply
 		if (this.fenHistory.length > 1) {
-			const maxBack = Math.min(4, this.fenHistory.length - 1)
+			const maxBack = Math.min(2, this.fenHistory.length - 1)
 			for (let back = 1; back <= maxBack; back++) {
 				const prevFen = this.fenHistory[this.fenHistory.length - 1 - back]
-				const healed = this.findMatchingPlySequence(prevFen, sample, this.perspective, 2)
+				const healed = this.findMatchingPlySequence(prevFen, sample, this.perspective, 1)
 				if (healed) {
 					const nextChess = new Chess()
 					nextChess.load(healed.fen)
@@ -1323,11 +1444,12 @@ export class CanvasBoardTracker {
 					this.fenHistory = this.fenHistory.slice(0, this.fenHistory.length - back)
 					this.pushHistoryFen(nextChess.fen())
 					this.moveCount = Math.max(0, this.moveCount - back + healed.plies)
-					this.learnTemplatesFromPosition(sample, nextChess, this.perspective)
 					this.lastCommittedVisSig = sample.visSig
+					this.lastTimelineSig = tlSig
+					this.lastReconstructSig = ""
 					this.prevSample = sample
 					const fen = nextChess.fen()
-					return {
+					const res: CanvasTrackerResult = {
 						chess: nextChess,
 						fen,
 						moveCount: this.moveCount,
@@ -1336,12 +1458,19 @@ export class CanvasBoardTracker {
 						source: "canvas_track",
 						sig: `canvas|${this.moveCount}|${fen}`,
 					}
+					this.lastResult = res
+					return res
 				}
 			}
 		}
 
+		// Avoid re-running pixel reconstruction repeatedly on the exact same frozen frame
+		if (this.lastReconstructSig === sample.visSig && this.lastResult) {
+			return { ...this.lastResult, normRect: sample.normRect }
+		}
+
 		// 4. Reconstruct full board position directly from <canvas> piece templates & silhouettes!
-		const reconstructed = this.reconstructBoardFromPixels(sample, this.perspective, timelineHint?.turn ?? null)
+		const reconstructed = this.reconstructBoardFromPixels(getFullSample(), this.perspective, timelineHint?.turn ?? null)
 		if (reconstructed) {
 			this.chess = reconstructed
 			if (timelineHint && timelineHint.moveCount > this.moveCount) {
@@ -1351,9 +1480,11 @@ export class CanvasBoardTracker {
 			}
 			this.pushHistoryFen(reconstructed.fen())
 			this.lastCommittedVisSig = sample.visSig
+			this.lastTimelineSig = tlSig
+			this.lastReconstructSig = sample.visSig
 			this.prevSample = sample
 			const fen = reconstructed.fen()
-			return {
+			const res: CanvasTrackerResult = {
 				chess: reconstructed,
 				fen,
 				moveCount: this.moveCount,
@@ -1362,9 +1493,11 @@ export class CanvasBoardTracker {
 				source: "canvas_reconstruct",
 				sig: `canvas|${this.moveCount}|${fen}`,
 			}
+			this.lastResult = res
+			return res
 		}
 
-		return null
+		return this.lastResult
 	}
 
 	public syncFromCanvas(
