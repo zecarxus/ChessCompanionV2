@@ -793,7 +793,7 @@ class ScreenBoardScanner(
 						val r = buf.get(off).toInt() and 0xFF
 						val g = buf.get(off + 1).toInt() and 0xFF
 						val b = buf.get(off + 2).toInt() and 0xFF
-						if (isOverlayAccentPixel(r, g, b)) {
+						if (sqArrowsScratch.isNotEmpty() && isOverlayAccentPixel(r, g, b)) {
 							gridValid[idx] = false
 							continue
 						}

@@ -374,18 +374,23 @@ class ChessWebViewActivity : AppCompatActivity() {
 					(function() {
 						if (window.__ccWebglHooked) return;
 						window.__ccWebglHooked = true;
-						var orig = HTMLCanvasElement.prototype.getContext;
-						HTMLCanvasElement.prototype.getContext = function(type, attrs) {
-							if (type === "webgl2" || type === "webgl" || type === "experimental-webgl") {
-								var next = {};
-								if (attrs && typeof attrs === "object") {
-									for (var k in attrs) next[k] = attrs[k];
+						function wrapProto(Proto) {
+							if (!Proto || !Proto.prototype || !Proto.prototype.getContext) return;
+							var orig = Proto.prototype.getContext;
+							Proto.prototype.getContext = function(type, attrs) {
+								if (type === "webgl2" || type === "webgl" || type === "experimental-webgl") {
+									var next = {};
+									if (attrs && typeof attrs === "object") {
+										for (var k in attrs) next[k] = attrs[k];
+									}
+									next.preserveDrawingBuffer = true;
+									return orig.call(this, type, next);
 								}
-								next.preserveDrawingBuffer = true;
-								return orig.call(this, type, next);
-							}
-							return orig.call(this, type, attrs);
-						};
+								return orig.call(this, type, attrs);
+							};
+						}
+						if (typeof HTMLCanvasElement !== "undefined") wrapProto(HTMLCanvasElement);
+						if (typeof OffscreenCanvas !== "undefined") wrapProto(OffscreenCanvas);
 					})();
 				""".trimIndent()
 

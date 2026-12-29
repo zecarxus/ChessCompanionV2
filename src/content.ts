@@ -12,7 +12,14 @@ import { engine } from "./engine.js"
 import { loadPopup } from "./popup.js"
 import { checkVersion } from "./version.js"
 
+let cachedRoots: (Document | ShadowRoot)[] = []
+let cachedRootsMs = 0
+
 const getAllRoots = (): (Document | ShadowRoot)[] => {
+	const now = Date.now()
+	if (cachedRoots.length > 0 && now - cachedRootsMs < 1500) {
+		return cachedRoots.filter((r) => (r === document ? true : (r as ShadowRoot).host?.isConnected ?? true))
+	}
 	const roots: (Document | ShadowRoot)[] = [document]
 	const seen = new Set<Document | ShadowRoot>([document])
 
@@ -43,6 +50,8 @@ const getAllRoots = (): (Document | ShadowRoot)[] => {
 			}
 		}
 	}
+	cachedRoots = roots
+	cachedRootsMs = now
 	return roots
 }
 
@@ -81,11 +90,6 @@ const dedupeByPly = (nodes: Element[]): Element[] => {
 }
 
 const queryMoveNodes = (): Element[] => {
-	const roots = getAllRoots()
-	for (const root of roots) {
-		const desktop = root.querySelectorAll("div[data-ply]:not(.time-white):not(.time-black)")
-		if (desktop.length > 0) return dedupeByPly(Array.from(desktop))
-	}
 	const fallbackSelectors = [
 		".move-list [data-ply]:not(.time-white):not(.time-black)",
 		"wc-simple-move-list [data-ply]:not(.time-white):not(.time-black)",
@@ -93,7 +97,21 @@ const queryMoveNodes = (): Element[] => {
 		"span.node-highlight-content",
 		".move-text-component",
 	].join(", ")
+
+	// Fast path on document directly (avoids scanning 3,000+ DOM elements via getAllRoots on every tick!)
+	const docDesktop = document.querySelectorAll("div[data-ply]:not(.time-white):not(.time-black)")
+	if (docDesktop.length > 0) return dedupeByPly(Array.from(docDesktop))
+	const docFallback = document.querySelectorAll(fallbackSelectors)
+	if (docFallback.length > 0) return dedupeByPly(Array.from(docFallback))
+
+	const roots = getAllRoots()
 	for (const root of roots) {
+		if (root === document) continue
+		const desktop = root.querySelectorAll("div[data-ply]:not(.time-white):not(.time-black)")
+		if (desktop.length > 0) return dedupeByPly(Array.from(desktop))
+	}
+	for (const root of roots) {
+		if (root === document) continue
 		const nodes = root.querySelectorAll(fallbackSelectors)
 		if (nodes.length > 0) return dedupeByPly(Array.from(nodes))
 	}
@@ -101,7 +119,6 @@ const queryMoveNodes = (): Element[] => {
 }
 
 const countGenericMoves = (): number => {
-	const roots = getAllRoots()
 	const selectors = [
 		"l4x kwdb",
 		"rm6 kwdb",
@@ -110,18 +127,29 @@ const countGenericMoves = (): number => {
 		".moves .move:not(.move-number)",
 		"[data-move]:not([data-move=''])",
 	]
-	for (const root of roots) {
+	const countInRoot = (root: Document | ShadowRoot): number => {
 		for (const sel of selectors) {
 			const nodes = root.querySelectorAll(sel)
 			if (nodes.length > 0) {
 				let count = 0
 				for (const n of Array.from(nodes)) {
+					if (n.closest("lines, line")) continue
 					const t = (n.textContent ?? "").replace(/\s+/g, "").trim()
 					if (t && !/^\d+\.+$/.test(t) && t !== "...") count++
 				}
 				if (count > 0) return count
 			}
 		}
+		return 0
+	}
+	const docCount = countInRoot(document)
+	if (docCount > 0) return docCount
+
+	const roots = getAllRoots()
+	for (const root of roots) {
+		if (root === document) continue
+		const c = countInRoot(root)
+		if (c > 0) return c
 	}
 	return 0
 }
@@ -472,6 +500,7 @@ const getCpReader = (): ChessPointReader => {
 
 export const markChessPointDirty = () => {
 	cachedBoardInfoMs = 0
+	cachedRootsMs = 0
 	lastCanvasSyncMs = 0
 	cpReader?.markDirty()
 }
@@ -494,6 +523,8 @@ export const isChessPointActive = (): boolean => {
 }
 
 export const getChessPointStatus = (): string => lastCanvasSourceLabel
+
+export const isCanvasPixelBlocked = (): boolean => canvasTracker?.wasLastSnapshotBlank() ?? false
 
 export const setCanvasPerspectiveHint = (color: "White" | "Black") => {
 	getCanvasTracker().setPerspectiveHint(color)
@@ -861,6 +892,8 @@ const syncCanvasState = (
 		if (cvRes && !(cvRes.source === "canvas_reconstruct" && tl.moveCount > 0)) {
 			if (cvRes.moveCount === 0 && cvRes.source === "canvas_track" && tl.moveCount > 2) {
 				getCpReader().reset()
+			} else if (tl.moveCount === 0 && lastCanvasSyncResult && lastCanvasSyncResult.moveCount > 2) {
+				tracker.resetGridCache()
 			}
 			setCanvasNormRect(cvRes.normRect)
 			lastCanvasSourceLabel =
@@ -925,7 +958,7 @@ const isChessCanvasBoard = (canvas: HTMLCanvasElement, root: Document | ShadowRo
 
 const detectCanvasPerspective = (canvas: HTMLCanvasElement, chess: Chess): "White" | "Black" | null => {
 	try {
-		// Use shared 128x128 offscreen snapshot instead of full-resolution Retina getImageData() (multi-MB stall on phones!)
+		// Use shared 192x192 offscreen snapshot instead of full-resolution Retina getImageData() (multi-MB stall on phones!)
 		const snap = getCanvasTracker().snapshotCanvas(canvas)
 		if (!snap || snap.w < 32 || snap.h < 32) return null
 		const { data, w, h } = snap
@@ -1160,10 +1193,22 @@ const findChessPointFallbackBoard = (
 	return best ? { board: best.board, root: best.root } : null
 }
 
+const chessComBoardHasDomPieces = (el: Element): boolean =>
+	el.querySelectorAll(".piece, [data-piece]").length > 0 ||
+	(el.shadowRoot ? el.shadowRoot.querySelectorAll(".piece, [data-piece]").length > 0 : false)
+
+const pickChessComBoard = (boards: Element[]): { board: HTMLElement; hasPieces: boolean } | null => {
+	const withPieces = pickLargestVisible(boards.filter(chessComBoardHasDomPieces))
+	if (withPieces) return { board: withPieces, hasPieces: true }
+	const visible = pickLargestVisible(boards)
+	if (visible) return { board: visible, hasPieces: false }
+	return null
+}
+
 const findActiveBoardInfo = (): ActiveBoardInfo => {
 	const now = Date.now()
 	if (cachedBoardInfo && cachedBoardInfo.board.isConnected) {
-		const cacheTtl = cachedBoardInfo.kind === "canvas_notation" || isChessPointPage() ? 1200 : 280
+		const cacheTtl = cachedBoardInfo.kind === "canvas_notation" && isChessPointPage() ? 1200 : isChessPointPage() ? 1200 : 320
 		if (now - cachedBoardInfoMs < cacheTtl) {
 			return cachedBoardInfo
 		}
@@ -1179,16 +1224,51 @@ const findActiveBoardInfo = (): ActiveBoardInfo => {
 			cachedBoardInfoMs = now
 			return cachedBoardInfo
 		}
+	} else {
+		// Fast path for Chess.com & Lichess directly in document (zero querySelectorAll('*') overhead!)
+		const docBoards = Array.from(document.querySelectorAll("wc-chess-board, chess-board"))
+		const picked = pickChessComBoard(docBoards)
+		if (picked) {
+			if (!picked.hasPieces) {
+				const subCv =
+					pickBestSquareCanvas(picked.board as unknown as Document) ??
+					(picked.board.shadowRoot ? pickBestSquareCanvas(picked.board.shadowRoot) : null)
+				if (subCv) {
+					cachedBoardInfo = { kind: "canvas_notation", board: subCv.canvas, root: subCv.root, layers: subCv.layers }
+					cachedBoardInfoMs = now
+					return cachedBoardInfo
+				}
+			}
+			cachedBoardInfo = { kind: "chesscom", board: picked.board, root: document }
+			cachedBoardInfoMs = now
+			return cachedBoardInfo
+		}
+		const docCg = pickLargestVisible(Array.from(document.querySelectorAll("cg-board")))
+		if (docCg) {
+			cachedBoardInfo = { kind: "chessground", board: docCg, root: document }
+			cachedBoardInfoMs = now
+			return cachedBoardInfo
+		}
 	}
 
 	const roots = getAllRoots()
 
-	// 1. Chess.com (highest priority — exact 1:1 behavior preserved!)
+	// 1. Chess.com (supports DOM pieces, Shadow DOM pieces, and 3D/Canvas board themes)
 	for (const root of roots) {
 		const boards = Array.from(root.querySelectorAll("wc-chess-board, chess-board"))
-		const best = pickLargestVisible(boards)
-		if (best) {
-			cachedBoardInfo = { kind: "chesscom", board: best, root }
+		const picked = pickChessComBoard(boards)
+		if (picked) {
+			if (!picked.hasPieces) {
+				const subCv =
+					pickBestSquareCanvas(picked.board as unknown as Document) ??
+					(picked.board.shadowRoot ? pickBestSquareCanvas(picked.board.shadowRoot) : null)
+				if (subCv) {
+					cachedBoardInfo = { kind: "canvas_notation", board: subCv.canvas, root: subCv.root, layers: subCv.layers }
+					cachedBoardInfoMs = now
+					return cachedBoardInfo
+				}
+			}
+			cachedBoardInfo = { kind: "chesscom", board: picked.board, root }
 			cachedBoardInfoMs = now
 			return cachedBoardInfo
 		}
@@ -1278,11 +1358,82 @@ export const getActiveBoardElement = (): HTMLElement | null => findActiveBoardIn
 
 export const hasCanvasBoard = (): boolean => !!findVisibleSquareCanvas()
 
+export const hasDomChessBoard = (): boolean =>
+	!!document.querySelector("wc-chess-board, chess-board, cg-board")
+
+const isRedPremoveElement = (el: Element): boolean => {
+	if (el.classList.contains("premove") || el.classList.contains("current-premove") || el.classList.contains("premove-dest")) {
+		return true
+	}
+	const dt = el.getAttribute("data-test-element") ?? ""
+	if (/premove/i.test(dt)) return true
+	const inlineBg = (el as HTMLElement).style?.backgroundColor ?? ""
+	const styleAttr = el.getAttribute("style") ?? ""
+	if (/#(?:f42a32|e02828|d92626|eb6150)/i.test(styleAttr)) return true
+	const bgStr = inlineBg || (() => {
+		try {
+			return getComputedStyle(el).backgroundColor
+		} catch {
+			return ""
+		}
+	})()
+	const m = bgStr.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i)
+	if (m) {
+		const r = parseInt(m[1], 10)
+		const g = parseInt(m[2], 10)
+		const b = parseInt(m[3], 10)
+		// Chess.com premove squares are red/coral (including semi-transparent blends over dark/blue/green boards)
+		if (r >= 150 && r - g >= 35 && r - b >= 28) return true
+	}
+	return false
+}
+
+const getPremoveNumericSquares = (): Set<string> => {
+	const sqs = new Set<string>()
+	const info = findActiveBoardInfo()
+	if (!info) return sqs
+	if (info.kind === "chessground") {
+		for (const el of Array.from(info.board.querySelectorAll("square.current-premove, square.premove-dest"))) {
+			const sq = getCgSquareFromEl(el, info.board)
+			if (sq) sqs.add(sq)
+		}
+		return sqs
+	}
+	if (info.kind === "chesscom") {
+		const collectFrom = (scope: Document | ShadowRoot | Element) => {
+			for (const el of Array.from(scope.querySelectorAll(".premove, [data-test-element*='premove'], .highlight"))) {
+				if (!isRedPremoveElement(el)) continue
+				let foundSq = false
+				for (const cls of Array.from(el.classList)) {
+					if (cls.startsWith("square-") && cls.length === 9) {
+						sqs.add(cls.slice(7))
+						foundSq = true
+					}
+				}
+				if (!foundSq) {
+					const rawSq = el.getAttribute("data-square") ?? el.getAttribute("data-coord")
+					const parsed = rawSq ? sqNameToNumeric(rawSq) : null
+					if (parsed) sqs.add(parsed)
+					else sqs.add("__pm__")
+				}
+			}
+		}
+		collectFrom(info.board)
+		if (info.board.shadowRoot) collectFrom(info.board.shadowRoot)
+	}
+	return sqs
+}
+
+export const hasActivePremove = (): boolean => getPremoveNumericSquares().size > 0
+
 export const isBoardDragging = (): boolean => {
 	const info = findActiveBoardInfo()
 	if (!info) return false
 	if (info.kind === "chesscom") {
-		return !!info.board.querySelector(".piece.dragging, .dragging")
+		return (
+			!!info.board.querySelector(".piece.dragging, .dragging") ||
+			!!info.board.shadowRoot?.querySelector(".piece.dragging, .dragging")
+		)
 	}
 	if (info.kind === "chessground") {
 		return !!info.board.querySelector("piece.dragging")
@@ -1434,18 +1585,39 @@ export const detectBottomPerspective = (): "White" | "Black" | null => {
 
 const getChessComPieceMap = (scope: Document | ShadowRoot | Element): Record<string, string> => {
 	const map: Record<string, string> = {}
-	const nodes = scope.querySelectorAll(".piece")
-	for (const el of Array.from(nodes)) {
-		let sq: string | null = null
-		let pc: string | null = null
-		for (const cls of Array.from(el.classList)) {
-			if (cls.startsWith("square-") && cls.length === 9) {
-				sq = cls.slice(7)
-			} else if (cls.length === 2 && (cls[0] === "w" || cls[0] === "b")) {
-				pc = cls
+	const scan = (target: Document | ShadowRoot | Element) => {
+		const nodes = target.querySelectorAll(".piece")
+		for (const el of Array.from(nodes)) {
+			if (el.classList.contains("dragging")) continue
+			let sq: string | null = null
+			let pc: string | null = null
+			for (const cls of Array.from(el.classList)) {
+				if (cls.startsWith("square-") && cls.length === 9) {
+					sq = cls.slice(7)
+				} else if (cls.length === 2 && (cls[0] === "w" || cls[0] === "b")) {
+					pc = cls
+				}
+			}
+			if (!pc) pc = extractPieceFromSquareEl(el)
+			if (!sq) {
+				const rawSq = el.getAttribute("data-square") ?? el.getAttribute("data-coord")
+				if (rawSq) sq = sqNameToNumeric(rawSq)
+			}
+			if (sq && pc) map[sq] = pc
+		}
+		if (Object.keys(map).length === 0) {
+			const dataNodes = target.querySelectorAll("[data-piece]")
+			for (const el of Array.from(dataNodes)) {
+				const pc = parsePieceToken(el.getAttribute("data-piece") ?? "")
+				const rawSq = el.getAttribute("data-square") ?? el.closest("[data-square]")?.getAttribute("data-square")
+				const sq = rawSq ? sqNameToNumeric(rawSq) : null
+				if (sq && pc) map[sq] = pc
 			}
 		}
-		if (sq && pc) map[sq] = pc
+	}
+	scan(scope)
+	if (Object.keys(map).length === 0 && typeof Element !== "undefined" && scope instanceof Element && scope.shadowRoot) {
+		scan(scope.shadowRoot)
 	}
 	return map
 }
@@ -1559,15 +1731,22 @@ const inferTurnFromHighlights = (pieceMap: Record<string, string>): "w" | "b" | 
 
 	if (!info || info.kind === "chesscom") {
 		const scope = info?.board ?? document
-		const highlights = scope.querySelectorAll(".highlight")
-		for (const el of Array.from(highlights)) {
-			for (const cls of Array.from(el.classList)) {
-				if (cls.startsWith("square-") && cls.length === 9) {
-					const sq = cls.slice(7)
-					const pc = pieceMap[sq]
-					if (pc && (pc[0] === "w" || pc[0] === "b")) seenColors.add(pc[0])
+		const checkHighlightsIn = (target: Document | ShadowRoot | Element) => {
+			const highlights = target.querySelectorAll(".highlight")
+			for (const el of Array.from(highlights)) {
+				if (isRedPremoveElement(el)) continue
+				for (const cls of Array.from(el.classList)) {
+					if (cls.startsWith("square-") && cls.length === 9) {
+						const sq = cls.slice(7)
+						const pc = pieceMap[sq]
+						if (pc && (pc[0] === "w" || pc[0] === "b")) seenColors.add(pc[0])
+					}
 				}
 			}
+		}
+		checkHighlightsIn(scope)
+		if (seenColors.size === 0 && typeof Element !== "undefined" && scope instanceof Element && scope.shadowRoot) {
+			checkHighlightsIn(scope.shadowRoot)
 		}
 		if (seenColors.size === 1) {
 			return seenColors.has("w") ? "b" : "w"
@@ -1658,8 +1837,10 @@ export const getBoardKey = (): string => {
 		return ""
 	}
 	const placement = keys.map((k) => `${k}:${pieceMap[k]}`).join(",")
-	const turn = inferTurnFromHighlights(pieceMap) ?? (getMoveCount() % 2 === 0 ? "w" : "b")
-	return `${turn}|${getMoveCount()}|${placement}`
+	const mc = getMoveCount()
+	const turn = inferTurnFromHighlights(pieceMap) ?? (mc % 2 === 0 ? "w" : "b")
+	const pm = hasActivePremove() ? "P" : ""
+	return `${turn}|${mc}|${pm}|${placement}`
 }
 
 export const getFen = () => {
@@ -1695,15 +1876,109 @@ const getMoves = () => {
 	const moveDivs = queryMoveNodes()
 	for (const moveDiv of moveDivs) {
 		const figEl = moveDiv.querySelector("[data-figurine]")
-		const piece = figEl?.getAttribute("data-figurine") ?? moveDiv.children[0]?.getAttribute("data-figurine") ?? ""
-		const mv = (moveDiv.textContent ?? "")
+		const piece = (figEl?.getAttribute("data-figurine") ?? moveDiv.children[0]?.getAttribute("data-figurine") ?? "").trim()
+		const mvRaw = (moveDiv.textContent ?? "")
+			.replace(/\d+:\d+(?:\.\d+)?/g, "")
 			.replace(/\s+/g, "")
-			.replace(/[!?]+/g, "")
+			.replace(/[!?‼⁇⁈⁉]+/g, "")
 			.trim()
-		if (!mv || /^\d+\.+$/.test(mv) || /^\d+:\d+/.test(mv)) continue
-		moves.push(mv.endsWith("=") ? mv + piece : piece + mv)
+		if (!mvRaw || /^\d+\.+$/.test(mvRaw)) continue
+		let mv = normalizeSanToken(mvRaw)
+		if (piece) {
+			if (mv.includes("=")) {
+				mv = mv.replace(/=(?=[+#]?$)/, `=${piece}`)
+			} else if (!mv.startsWith(piece)) {
+				mv = piece + mv
+			}
+		}
+		moves.push(mv)
 	}
 	return moves.join(" ")
+}
+
+const getLichessMoves = (): string => {
+	const nodes = document.querySelectorAll("l4x kwdb, rm6 kwdb, .tview2 move")
+	if (nodes.length === 0) return ""
+	const moves: string[] = []
+	for (const n of Array.from(nodes)) {
+		if (n.closest("lines, line")) continue
+		const mvRaw = (n.textContent ?? "")
+			.replace(/\s+/g, "")
+			.replace(/[!?‼⁇]+/g, "")
+			.trim()
+		if (!mvRaw || /^\d+\.+$/.test(mvRaw) || mvRaw === "..." || /^\d+:\d+/.test(mvRaw)) continue
+		moves.push(normalizeSanToken(mvRaw))
+	}
+	return moves.join(" ")
+}
+
+const countChessPieceMapDiff = (chess: Chess, pieceMap: Record<string, string>, ignoreNumSqs?: Set<string>): number => {
+	const board = chess.board()
+	let diff = 0
+	for (let r = 0; r < 8; r++) {
+		const rank = 8 - r
+		for (let c = 0; c < 8; c++) {
+			const numSq = `${c + 1}${rank}`
+			if (ignoreNumSqs?.has(numSq)) continue
+			const sq = board[r][c]
+			const expected = sq ? `${sq.color}${sq.type}` : undefined
+			const actual = pieceMap[numSq]
+			if (expected !== actual) diff++
+		}
+	}
+	return diff
+}
+
+const bridgeChessToPieceMap = (baseChess: Chess, pieceMap: Record<string, string>, ignoreNumSqs?: Set<string>): Chess | null => {
+	const startFen = baseChess.fen()
+	const changedSqs = new Set<string>()
+	const board = baseChess.board()
+	for (let r = 0; r < 8; r++) {
+		const rank = 8 - r
+		const fileChars = "abcdefgh"
+		for (let c = 0; c < 8; c++) {
+			const numSq = `${c + 1}${rank}`
+			if (ignoreNumSqs?.has(numSq)) continue
+			const sq = board[r][c]
+			const expected = sq ? `${sq.color}${sq.type}` : undefined
+			const actual = pieceMap[numSq]
+			if (expected !== actual) changedSqs.add(`${fileChars[c]}${rank}`)
+		}
+	}
+	if (changedSqs.size === 0) return baseChess
+	if (changedSqs.size > 10) return null
+
+	const clone1 = new Chess(startFen)
+	const moves1 = clone1.moves({ verbose: true })
+	// Fast 1-ply match (covers DOM running 1 move ahead of PGN, e.g. rapid move or capture)
+	for (const m of moves1) {
+		if (!changedSqs.has(m.from) && !changedSqs.has(m.to)) continue
+		clone1.move(m)
+		if (countChessPieceMapDiff(clone1, pieceMap, ignoreNumSqs) === 0) {
+			return clone1
+		}
+		clone1.undo()
+	}
+
+	// Fast 2-ply match (covers opponent move + user premove executing before move list updates)
+	for (const m1 of moves1) {
+		if (!changedSqs.has(m1.from) && !changedSqs.has(m1.to)) continue
+		if (m1.promotion && m1.promotion !== "q") continue
+		clone1.move(m1)
+		const moves2 = clone1.moves({ verbose: true })
+		for (const m2 of moves2) {
+			if (!changedSqs.has(m2.from) && !changedSqs.has(m2.to)) continue
+			if (m2.promotion && m2.promotion !== "q") continue
+			clone1.move(m2)
+			if (countChessPieceMapDiff(clone1, pieceMap, ignoreNumSqs) === 0) {
+				return clone1
+			}
+			clone1.undo()
+		}
+		clone1.undo()
+	}
+
+	return null
 }
 
 export const getChess = (forcedGamemode: string | null = null) => {
@@ -1712,6 +1987,18 @@ export const getChess = (forcedGamemode: string | null = null) => {
 
 	const activeInfo = findActiveBoardInfo()
 	if (activeInfo?.kind === "canvas_notation") {
+		if (gamemode && !isChessPointPage()) {
+			const pgnMoves = getMoves() || getLichessMoves()
+			if (pgnMoves.length > 0) {
+				const pgnChess = new Chess()
+				try {
+					pgnChess.loadPgn(pgnMoves)
+					return pgnChess
+				} catch {
+					// Fall through to canvas pixel tracker
+				}
+			}
+		}
 		const cvRes = syncCanvasState(activeInfo.board, activeInfo.root, activeInfo.layers)
 		if (cvRes) return cvRes.chess
 		const st = getCanvasNotationState(activeInfo.root, activeInfo.board)
@@ -1732,16 +2019,45 @@ export const getChess = (forcedGamemode: string | null = null) => {
 
 	const pieceMap = getPieceMap()
 	const hasBoard = Object.keys(pieceMap).length > 0
+	const premoveSqs = getPremoveNumericSquares()
+	const premoveQueued = premoveSqs.size > 0
 
+	let pgnFallback: Chess | null = null
 	if (gamemode) {
-		const moves = getMoves()
+		const moves = activeInfo?.kind === "chessground" ? getLichessMoves() || getMoves() : getMoves()
 		if (moves.length > 0) {
 			const chess = new Chess()
 			try {
 				chess.loadPgn(moves)
-				// Sanity-check move-list turn against live board highlight turn so stale/partial move lists never desync.
+				pgnFallback = chess
+				if (!hasBoard) {
+					return chess
+				}
+				const domDiff = countChessPieceMapDiff(chess, pieceMap)
+				if (domDiff === 0) {
+					return chess
+				}
+				// PGN is slightly behind live DOM pieces (common during premoves & bullet recaptures): bridge 1..2 legal plies cleanly!
+				const bridged = bridgeChessToPieceMap(chess, pieceMap)
+				if (bridged) {
+					return bridged
+				}
+				// If a premove visually displaced piece(s) on premove squares, bridge/match ignoring those premove squares!
+				if (premoveQueued) {
+					if (countChessPieceMapDiff(chess, pieceMap, premoveSqs) === 0) {
+						return chess
+					}
+					const bridgedPm = bridgeChessToPieceMap(chess, pieceMap, premoveSqs)
+					if (bridgedPm) {
+						return bridgedPm
+					}
+					if (domDiff <= 6) {
+						return chess
+					}
+				}
+				// Sanity-check move-list turn against live board highlight turn before falling back to DOM FEN.
 				const liveTurn = inferTurnFromHighlights(pieceMap)
-				if (!liveTurn || chess.turn() === liveTurn) {
+				if (!liveTurn || (chess.turn() === liveTurn && domDiff <= 1)) {
 					return chess
 				}
 			} catch {
@@ -1750,7 +2066,10 @@ export const getChess = (forcedGamemode: string | null = null) => {
 		}
 	}
 
-	if (!hasBoard) throw new Error("No game found")
+	if (!hasBoard) {
+		if (pgnFallback) return pgnFallback
+		throw new Error("No game found")
+	}
 	const fen = getFen()
 	const chess = new Chess()
 	try {
@@ -1768,6 +2087,7 @@ export const getChess = (forcedGamemode: string | null = null) => {
 				// Fall through
 			}
 		}
+		if (pgnFallback) return pgnFallback
 		throw new Error("No game found")
 	}
 }
@@ -1779,6 +2099,7 @@ const win = window as unknown as {
 win.__ccOnRouteChange = () => {
 	cachedBoardInfo = null
 	cachedBoardInfoMs = 0
+	cachedRootsMs = 0
 	lastCanvasSyncMs = 0
 	lastCanvasGpuMs = 0
 	lastCanvasSyncTlSig = ""

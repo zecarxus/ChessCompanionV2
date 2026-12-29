@@ -7,6 +7,8 @@ import {
 	getChessPointReadMode,
 	getChessPointStatus,
 	hasCanvasBoard,
+	hasDomChessBoard,
+	isCanvasPixelBlocked,
 	isChessPointActive,
 	markChessPointDirty,
 	setCanvasPerspectiveHint,
@@ -93,6 +95,7 @@ const html = `
 				<button type="button" class="cc-button" id="cc-cp-auto" style="flex: 1; font-size: 11px; padding: 4px 2px; margin: 0;">Auto</button>
 				<button type="button" class="cc-button" id="cc-cp-timeline" style="flex: 1; font-size: 11px; padding: 4px 2px; margin: 0;">Timeline</button>
 				<button type="button" class="cc-button" id="cc-cp-canvas" style="flex: 1; font-size: 11px; padding: 4px 2px; margin: 0;">Canvas</button>
+				<button type="button" class="cc-button" id="cc-cp-overlay" style="display: none; flex: 1; font-size: 11px; padding: 4px 2px; margin: 0; background: #0f766e;">Overlay</button>
 			</div>
 		</div>
 
@@ -743,6 +746,26 @@ export const loadPopup = () => {
 	const cpAutoBtn = document.getElementById("cc-cp-auto") as HTMLButtonElement | null
 	const cpTimelineBtn = document.getElementById("cc-cp-timeline") as HTMLButtonElement | null
 	const cpCanvasBtn = document.getElementById("cc-cp-canvas") as HTMLButtonElement | null
+	const cpOverlayBtn = document.getElementById("cc-cp-overlay") as HTMLButtonElement | null
+
+	const launchNativeScreenOverlay = (notice: string) => {
+		const bridge = (window as unknown as {
+			ChessCompanionNative?: {
+				launchScreenOverlay?: () => void
+				launchScreenOverlayWithColor?: (color: string) => void
+			}
+		}).ChessCompanionNative
+		if (!bridge?.launchScreenOverlay && !bridge?.launchScreenOverlayWithColor) return false
+		parent.style.display = "none"
+		localStorage.setItem("cc-popup", "false")
+		toast(notice, "#10b981")
+		if (manualColorOverride && bridge.launchScreenOverlayWithColor) {
+			bridge.launchScreenOverlayWithColor(currentColor.innerText)
+		} else if (bridge.launchScreenOverlay) {
+			bridge.launchScreenOverlay()
+		}
+		return true
+	}
 
 	let lastCpBoxKey = ""
 	const refreshCpModeUi = () => {
@@ -750,7 +773,10 @@ export const loadPopup = () => {
 		const show = isChessPointActive()
 		const mode = show ? getChessPointReadMode() : ""
 		const status = show ? getChessPointStatus() : ""
-		const key = `${show ? 1 : 0}|${mode}|${status}`
+		const hasNativeOverlay = !!(window as unknown as {
+			ChessCompanionNative?: { launchScreenOverlay?: () => void }
+		}).ChessCompanionNative?.launchScreenOverlay
+		const key = `${show ? 1 : 0}|${mode}|${status}|${hasNativeOverlay ? 1 : 0}`
 		if (key === lastCpBoxKey) return
 		lastCpBoxKey = key
 		cpBox.style.display = show ? "block" : "none"
@@ -758,6 +784,7 @@ export const loadPopup = () => {
 		if (cpAutoBtn) styleChoiceBtn(cpAutoBtn, mode === "auto")
 		if (cpTimelineBtn) styleChoiceBtn(cpTimelineBtn, mode === "timeline")
 		if (cpCanvasBtn) styleChoiceBtn(cpCanvasBtn, mode === "canvas")
+		if (cpOverlayBtn) cpOverlayBtn.style.display = hasNativeOverlay ? "inline-block" : "none"
 		if (cpSourceEl && cpSourceEl.innerText !== status) cpSourceEl.innerText = status
 	}
 
@@ -778,6 +805,11 @@ export const loadPopup = () => {
 		refreshCpModeUi()
 		recheckTurnNow()
 		toast("ChessPoint: Canvas pixel mode", "#413931")
+	})
+	cpOverlayBtn?.addEventListener("click", () => {
+		if (!launchNativeScreenOverlay("Starting Screen Overlay over ChessPoint...")) {
+			toast("Use Home → 5. System Screen Overlay for external overlay scanning.", "#d97706")
+		}
 	})
 	refreshCpModeUi()
 	setTimeout(refreshCpModeUi, 800)
@@ -804,28 +836,18 @@ export const loadPopup = () => {
 			try {
 				chess = getChess()
 			} catch {
-				// On ChessPoint, NEVER kick the user out into System Screen Overlay — stay inside the webapp!
+				// Stay inside ChessPoint webapp whenever readable; only fall back to Screen Overlay if WebGL canvas pixels are blocked!
 				if (isChessPointActive()) {
-					toast("Open an active ChessPoint game (Move Timeline or board visible), then tap Start.", "#d97706")
+					if (hasCanvasBoard() && isCanvasPixelBlocked()) {
+						if (launchNativeScreenOverlay("Canvas pixels locked — starting Screen Overlay...")) {
+							return
+						}
+					}
+					toast("Open an active ChessPoint game first (or tap Overlay in ChessPoint Reader).", "#d97706")
 					return
 				}
-				if (hasCanvasBoard()) {
-					const bridge = (window as unknown as {
-						ChessCompanionNative?: {
-							launchScreenOverlay?: () => void
-							launchScreenOverlayWithColor?: (color: string) => void
-						}
-					}).ChessCompanionNative
-					if (bridge?.launchScreenOverlay || bridge?.launchScreenOverlayWithColor) {
-						parent.style.display = "none"
-						localStorage.setItem("cc-popup", "false")
-						toast("Canvas board detected — starting Screen Overlay...", "#10b981")
-						if (manualColorOverride && bridge.launchScreenOverlayWithColor) {
-							bridge.launchScreenOverlayWithColor(currentColor.innerText)
-						} else if (bridge.launchScreenOverlay) {
-							bridge.launchScreenOverlay()
-						}
-					} else {
+				if (hasCanvasBoard() && !hasDomChessBoard()) {
+					if (!launchNativeScreenOverlay("Canvas board detected — starting Screen Overlay...")) {
 						toast("Canvas board detected — go Home → 5. System Screen Overlay to scan this board!", "#d97706")
 					}
 				} else {

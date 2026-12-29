@@ -178,7 +178,7 @@ export const isCanvasCheckerboard = (data: Uint8ClampedArray, w: number, h: numb
 			if (seamEnergy(data, w, h, px, sy + oy, px, sy - oy) >= 14) hHits++
 		}
 	}
-	return vHits / vTotal >= 0.42 && hHits / hTotal >= 0.42
+	return vHits / vTotal >= 0.36 && hHits / hTotal >= 0.36
 }
 
 /**
@@ -215,6 +215,32 @@ export const isPixelBufferBlank = (data: Uint8ClampedArray, w: number, h: number
 	return (maxR - minR) + (maxG - minG) + (maxB - minB) < 22
 }
 
+const signedSeamDiff = (
+	data: Uint8ClampedArray,
+	w: number,
+	h: number,
+	x1: number,
+	y1: number,
+	x2: number,
+	y2: number,
+): number => {
+	const p1 = samplePixel(data, w, h, x1, y1)
+	const p2 = samplePixel(data, w, h, x2, y2)
+	const dl = p1.lu - p2.lu
+	if (Math.abs(dl) >= 14) return dl
+	const dr = p1.r - p2.r
+	const dg = p1.g - p2.g
+	const db = p1.b - p2.b
+	const dom =
+		Math.abs(dr) >= Math.abs(dg) && Math.abs(dr) >= Math.abs(db)
+			? dr
+			: Math.abs(dg) >= Math.abs(db)
+				? dg
+				: db
+	const mag = (Math.abs(dr) + Math.abs(dg) + Math.abs(db)) * 0.45
+	return mag >= 14 ? (dom >= 0 ? mag : -mag) : 0
+}
+
 /**
  * Locates a square 8x8 chessboard sub-region inside a rectangular full-viewport <canvas>
  * (such as Flutter Web CanvasKit on mobile portrait or desktop landscape screens).
@@ -237,25 +263,45 @@ export const detectViewportBoardCrop = (
 
 		let vHits = 0
 		let hHits = 0
+		let vAltRows = 0
+		let hAltCols = 0
 		let vEnergySum = 0
 		let hEnergySum = 0
-		for (let k = 1; k <= 7; k++) {
-			const sx = left + k * cell
-			const sy = top + k * cell
-			for (let i = 0; i < 8; i++) {
-				// Avoid piece centers & bottom/left coordinate text: check top/bottom band near each seam
-				const py = top + (i + (i === 7 ? 0.18 : 0.22)) * cell
-				const px = left + (i + (i === 0 ? 0.80 : 0.78)) * cell
-				const ve = seamEnergy(data, pw, ph, sx + ox, py, sx - ox, py)
-				const he = seamEnergy(data, pw, ph, px, sy + oy, px, sy - oy)
+		for (let i = 0; i < 8; i++) {
+			const py = top + (i + (i === 7 ? 0.16 : 0.22)) * cell
+			const px = left + (i + (i === 0 ? 0.84 : 0.78)) * cell
+			let vPrevSign = 0
+			let vAlt = 0
+			let hPrevSign = 0
+			let hAlt = 0
+			for (let k = 1; k <= 7; k++) {
+				const sx = left + k * cell
+				const sy = top + k * cell
+				const vd = signedSeamDiff(data, pw, ph, sx + ox, py, sx - ox, py)
+				const ve = Math.abs(vd)
 				vEnergySum += ve
+				if (ve >= 14) {
+					vHits++
+					const s = vd > 0 ? 1 : -1
+					if (vPrevSign === 0 || s !== vPrevSign) vAlt++
+					vPrevSign = s
+				}
+				const hd = signedSeamDiff(data, pw, ph, px, sy + oy, px, sy - oy)
+				const he = Math.abs(hd)
 				hEnergySum += he
-				if (ve >= 15) vHits++
-				if (he >= 15) hHits++
+				if (he >= 14) {
+					hHits++
+					const s = hd > 0 ? 1 : -1
+					if (hPrevSign === 0 || s !== hPrevSign) hAlt++
+					hPrevSign = s
+				}
 			}
+			if (vAlt >= 4) vAltRows++
+			if (hAlt >= 4) hAltCols++
 		}
 
-		// Sample square parity & interior flatness in the upper corners of every cell (avoids piece crowns & bottom coords)
+		// Sample square parity in upper-center / upper-right perimeter so top-left '8'..'1', bottom-right 'a'..'h',
+		// and centered piece silhouettes never trigger false parity mismatches on edge ranks/files!
 		const lR: number[] = []
 		const lG: number[] = []
 		const lB: number[] = []
@@ -267,12 +313,13 @@ export const detectViewportBoardCrop = (
 		const sqB = new Float32Array(64)
 		let interiorFlat = 0
 		for (let row = 0; row < 8; row++) {
-			const sy = top + (row + 0.10) * cell
+			const sy = top + (row + 0.08) * cell
+			const sy2 = top + (row + 0.22) * cell
 			for (let col = 0; col < 8; col++) {
-				const p1 = samplePixel(data, pw, ph, left + (col + 0.18) * cell, sy)
-				const p2 = samplePixel(data, pw, ph, left + (col + 0.82) * cell, sy)
+				const p1 = samplePixel(data, pw, ph, left + (col + 0.50) * cell, sy)
+				const p2 = samplePixel(data, pw, ph, left + (col + 0.85) * cell, sy2)
 				const inDiff = Math.abs(p1.r - p2.r) + Math.abs(p1.g - p2.g) + Math.abs(p1.b - p2.b)
-				if (inDiff < 24) interiorFlat++
+				if (inDiff < 28) interiorFlat++
 				const mr = (p1.r + p2.r) * 0.5
 				const mg = (p1.g + p2.g) * 0.5
 				const mb = (p1.b + p2.b) * 0.5
@@ -300,14 +347,16 @@ export const detectViewportBoardCrop = (
 		const darkRefB = medianNum(dB)
 		const lightDarkSep =
 			Math.abs(lightRefR - darkRefR) + Math.abs(lightRefG - darkRefG) + Math.abs(lightRefB - darkRefB)
-		if (lightDarkSep < 26) return { score: -1e9, valid: false }
+		if (lightDarkSep < 24) return { score: -1e9, valid: false }
 
 		let parityMatches = 0
+		const rowMatches = new Uint8Array(8)
+		const colMatches = new Uint8Array(8)
 		const rowLight = new Uint8Array(8)
 		const rowDark = new Uint8Array(8)
 		const colLight = new Uint8Array(8)
 		const colDark = new Uint8Array(8)
-		const sqTol = Math.max(24, lightDarkSep * 0.48)
+		const sqTol = Math.max(32, lightDarkSep * 0.55)
 		for (let row = 0; row < 8; row++) {
 			for (let col = 0; col < 8; col++) {
 				const idx = row * 8 + col
@@ -316,8 +365,10 @@ export const detectViewportBoardCrop = (
 					Math.abs(sqR[idx] - lightRefR) + Math.abs(sqG[idx] - lightRefG) + Math.abs(sqB[idx] - lightRefB)
 				const dDark =
 					Math.abs(sqR[idx] - darkRefR) + Math.abs(sqG[idx] - darkRefG) + Math.abs(sqB[idx] - darkRefB)
-				if (isEven ? dLight + 8 < dDark : dDark + 8 < dLight) {
+				if (isEven ? dLight + 6 < dDark : dDark + 6 < dLight) {
 					parityMatches++
+					rowMatches[row]++
+					colMatches[col]++
 					if (isEven && dLight <= sqTol) {
 						rowLight[row]++
 						colLight[col]++
@@ -329,23 +380,25 @@ export const detectViewportBoardCrop = (
 			}
 		}
 
-		// Ensure outer borders (row 0/7, col 0/7) are real alternating board edges, not shifted onto uniform canvas bg
-		const edgesValid =
-			rowLight[0] >= 2 &&
-			rowDark[0] >= 2 &&
-			rowLight[7] >= 2 &&
-			rowDark[7] >= 2 &&
-			colLight[0] >= 2 &&
-			colDark[0] >= 2 &&
-			colLight[7] >= 2 &&
-			colDark[7] >= 2
+		// Ensure outer borders belong to the checkerboard rather than drifting 1 row/col onto blank canvas bg,
+		// while tolerating ChessPoint corner coords ('8'..'1', 'a'..'h') and colored check/last-move highlights.
+		const edgeOk = (lightCnt: number, darkCnt: number, totalMatch: number) =>
+			(lightCnt >= 1 && darkCnt >= 1 && totalMatch >= 3) || totalMatch >= 4
+		const edgesPassed =
+			(edgeOk(rowLight[0], rowDark[0], rowMatches[0]) ? 1 : 0) +
+			(edgeOk(rowLight[7], rowDark[7], rowMatches[7]) ? 1 : 0) +
+			(edgeOk(colLight[0], colDark[0], colMatches[0]) ? 1 : 0) +
+			(edgeOk(colLight[7], colDark[7], colMatches[7]) ? 1 : 0)
+		const edgesValid = edgesPassed >= 3 && rowMatches[0] >= 2 && rowMatches[7] >= 2 && colMatches[0] >= 2 && colMatches[7] >= 2
 
 		const vFrac = vHits / 56
 		const hFrac = hHits / 56
 		const pFrac = parityMatches / 64
-		const valid = edgesValid && vFrac >= 0.45 && hFrac >= 0.45 && pFrac >= 0.60
+		const valid = edgesValid && vFrac >= 0.40 && hFrac >= 0.40 && (vAltRows >= 4 || hAltCols >= 4) && pFrac >= 0.56
 		const score =
-			(edgesValid ? 200 : 0) +
+			edgesPassed * 55 +
+			(edgesValid ? 160 : 0) +
+			(vAltRows + hAltCols) * 12 +
 			(vHits + hHits) * 8 +
 			parityMatches * 10 +
 			interiorFlat * 4 +
@@ -360,19 +413,21 @@ export const detectViewportBoardCrop = (
 
 	const sizes =
 		pw <= ph
-			? [0.96, 0.92, 0.88, 0.82, 0.74].map((f) => Math.round(minDim * f))
-			: [0.94, 0.86, 0.78, 0.70, 0.60, 0.50].map((f) => Math.round(minDim * f))
+			? [1.0, 0.98, 0.96, 0.94, 0.92, 0.89, 0.85, 0.80, 0.74, 0.66].map((f) => Math.round(minDim * f))
+			: [0.96, 0.92, 0.87, 0.82, 0.76, 0.68, 0.60, 0.50].map((f) => Math.round(minDim * f))
 
 	for (const size of sizes) {
 		if (size < 68 || size > pw || size > ph) continue
-		const stepY = Math.max(2, Math.round(size / 36))
+		const stepY = Math.max(2, Math.round(size / 42))
 		const leftCandidates: number[] = []
 		if (pw <= ph) {
 			const c = Math.round((pw - size) / 2)
 			leftCandidates.push(c)
-			if (c >= 3) leftCandidates.push(c - 3, c + 3)
+			for (const off of [-6, -3, 3, 6]) {
+				if (c + off >= 0 && c + off + size <= pw) leftCandidates.push(c + off)
+			}
 		} else {
-			const stepX = Math.max(3, Math.round(size / 32))
+			const stepX = Math.max(3, Math.round(size / 36))
 			for (let lx = 0; lx <= pw - size; lx += stepX) {
 				leftCandidates.push(lx)
 			}
@@ -399,15 +454,15 @@ export const detectViewportBoardCrop = (
 
 	if (!bestRect || !bestValid) return null
 
-	// Local 1px coordinate & scale refinement (eliminates any 1-3px drift across rank 8 / file h)
+	// Local 1px coordinate & scale refinement (eliminates any 1-5px drift across rank 8 / file h)
 	let { left, top, size } = bestRect
-	for (const ds of [-6, -4, -3, -2, -1, 0, 1, 2, 3, 4, 6]) {
+	for (const ds of [-8, -6, -4, -3, -2, -1, 0, 1, 2, 3, 4, 6, 8]) {
 		const candS = size + ds
 		if (candS < 68 || candS > pw || candS > ph) continue
-		for (let dt = -5; dt <= 5; dt++) {
+		for (let dt = -6; dt <= 6; dt++) {
 			const candT = top + dt
 			if (candT < 0 || candT + candS > ph) continue
-			for (let dl = -5; dl <= 5; dl++) {
+			for (let dl = -6; dl <= 6; dl++) {
 				const candL = left + dl
 				if (candL < 0 || candL + candS > pw) continue
 				const res = scoreCandidate(candL, candT, candS)
@@ -621,7 +676,9 @@ export const analyzeCanvasPixels = (
 
 			const occupied =
 				!isCyanMoveDotOnly &&
-				(edgeRatio >= 0.14 || (edgeRatio >= 0.10 && pieceRatio >= 0.30)) &&
+				(edgeRatio >= 0.14 ||
+					(edgeRatio >= 0.10 && pieceRatio >= 0.30) ||
+					(pieceRatio >= 0.40 && (darkRatio >= 0.20 || whiteRatio >= 0.20))) &&
 				(darkRatio >= 0.10 || whiteRatio >= 0.08 || pieceRatio >= 0.22)
 
 			visOcc[idx] = occupied
@@ -966,6 +1023,8 @@ export class CanvasBoardTracker {
 	private lastResult: CanvasTrackerResult | null = null
 	private lastRawHash = 0
 	private hasRawHash = false
+	private lastSnapshotBlank = false
+	private mismatchStreak = 0
 
 	constructor(host = "default") {
 		this.host = host
@@ -1029,6 +1088,10 @@ export class CanvasBoardTracker {
 		return this.cachedCropNorm ?? { rx: 0, ry: 0, rw: 1, rh: 1 }
 	}
 
+	public wasLastSnapshotBlank(): boolean {
+		return this.lastSnapshotBlank
+	}
+
 	public snapshotCanvas(
 		canvas: HTMLCanvasElement,
 		layers?: HTMLCanvasElement[] | null,
@@ -1037,7 +1100,7 @@ export class CanvasBoardTracker {
 		const primary = stack.find((c) => c.width >= 64 && c.height >= 64)
 		if (!primary) return null
 		try {
-			const sz = 128
+			const sz = 192
 			const cw = primary.width
 			const ch = primary.height
 			const doc = primary.ownerDocument ?? document
@@ -1049,16 +1112,16 @@ export class CanvasBoardTracker {
 				this.cachedCropDimKey = cropDimKey
 			} else {
 				const now = Date.now()
-				if (this.cachedCropDimKey !== cropDimKey || (!this.cachedCropNorm && now - this.lastCropProbeMs >= 350)) {
+				if (this.cachedCropDimKey !== cropDimKey || (!this.cachedCropNorm && now - this.lastCropProbeMs >= 320)) {
 					this.lastCropProbeMs = now
 					const minDim = Math.min(cw, ch)
-					const scale = Math.min(1, 192 / minDim)
+					const scale = Math.min(1, 240 / minDim)
 					const pw = Math.max(64, Math.round(cw * scale))
 					const ph = Math.max(64, Math.round(ch * scale))
 					if (!this.probeCanvas) {
 						this.probeCanvas = doc.createElement("canvas")
 					}
-					if (this.probeCanvas.width !== pw || this.probeCanvas.height !== ph) {
+					if (this.probeCanvas.width !== pw || this.probeCanvas.height !== ph || !this.probeCtx) {
 						this.probeCanvas.width = pw
 						this.probeCanvas.height = ph
 						this.probeCtx = this.probeCanvas.getContext("2d", { willReadFrequently: true })
@@ -1071,6 +1134,12 @@ export class CanvasBoardTracker {
 							}
 						}
 						const pImg = this.probeCtx.getImageData(0, 0, pw, ph)
+						if (isPixelBufferBlank(pImg.data, pw, ph)) {
+							this.lastSnapshotBlank = true
+							this.cachedCropNorm = null
+							return null
+						}
+						this.lastSnapshotBlank = false
 						const foundCrop = detectViewportBoardCrop(pImg.data, pw, ph)
 						this.cachedCropNorm = foundCrop
 						this.cachedCropDimKey = cropDimKey
@@ -1083,7 +1152,7 @@ export class CanvasBoardTracker {
 			}
 
 			const crop = this.cachedCropNorm ?? { rx: 0, ry: 0, rw: 1, rh: 1 }
-			// Normalize the cropped board into a lean 128x128 offscreen 2D buffer (drastically faster on phones!).
+			// Normalize the cropped board into a 192x192 (24x24px/sq) offscreen 2D buffer for crisp silhouettes.
 			if (!this.offCanvas) {
 				this.offCanvas = doc.createElement("canvas")
 				this.offCanvas.width = sz
@@ -1106,7 +1175,11 @@ export class CanvasBoardTracker {
 					}
 				}
 				const img = this.offCtx.getImageData(0, 0, sz, sz)
-				if (isPixelBufferBlank(img.data, sz, sz)) return null
+				if (isPixelBufferBlank(img.data, sz, sz)) {
+					this.lastSnapshotBlank = true
+					return null
+				}
+				this.lastSnapshotBlank = false
 				if (isRectangular && !isCanvasCheckerboard(img.data, sz, sz)) {
 					// Layout navigated (e.g. Game -> Lobby or rotated): invalidate stale crop and re-probe on next check!
 					this.cachedCropNorm = null
@@ -1124,10 +1197,11 @@ export class CanvasBoardTracker {
 			const ctx = primary.getContext("2d", { willReadFrequently: true }) ?? primary.getContext("2d")
 			if (!ctx) return null
 			const img = ctx.getImageData(0, 0, primary.width, primary.height)
-			return isPixelBufferBlank(img.data, primary.width, primary.height)
-				? null
-				: { data: img.data, w: primary.width, h: primary.height }
+			const blank = isPixelBufferBlank(img.data, primary.width, primary.height)
+			this.lastSnapshotBlank = blank
+			return blank ? null : { data: img.data, w: primary.width, h: primary.height }
 		} catch {
+			this.lastSnapshotBlank = true
 			return null
 		}
 	}
@@ -1253,10 +1327,10 @@ export class CanvasBoardTracker {
 		}
 
 		const targetMismatches = collectMismatchSquares(startChess)
-		const safeMaxDepth = Math.min(maxDepth, 2)
-		const deadlineMs = Date.now() + 45
+		const safeMaxDepth = Math.min(maxDepth, 3)
+		const deadlineMs = Date.now() + 65
 		let visitedNodes = 0
-		const MAX_NODES = 360
+		const MAX_NODES = 650
 
 		const rankMoves = <T extends { from: string; to: string }>(moves: T[]): T[] => {
 			const both: T[] = []
@@ -1675,6 +1749,7 @@ export class CanvasBoardTracker {
 					this.lastCommittedVisSig = sample.visSig
 					this.lastTimelineSig = tlSig
 					this.lastReconstructSig = ""
+					this.mismatchStreak = 0
 					this.prevSample = sample
 					const fen = tlChess.fen()
 					const res: CanvasTrackerResult = {
@@ -1723,6 +1798,7 @@ export class CanvasBoardTracker {
 			this.lastCommittedVisSig = sample.visSig
 			this.lastTimelineSig = tlSig
 			this.lastReconstructSig = ""
+			this.mismatchStreak = 0
 			this.prevSample = sample
 			const fen = this.chess.fen()
 			const res: CanvasTrackerResult = {
@@ -1760,6 +1836,7 @@ export class CanvasBoardTracker {
 			this.lastCommittedVisSig = sample.visSig
 			this.lastTimelineSig = tlSig
 			this.lastReconstructSig = ""
+			this.mismatchStreak = 0
 			this.prevSample = sample
 			const fen = this.chess.fen()
 			const res: CanvasTrackerResult = {
@@ -1775,8 +1852,8 @@ export class CanvasBoardTracker {
 			return res
 		}
 
-		// 3. Try bounded 1..2 ply legal bridge from current tracked position
-		const bridged = this.findMatchingPlySequence(this.chess.fen(), sample, this.perspective, 2)
+		// 3. Try bounded 1..3 ply legal bridge from current tracked position
+		const bridged = this.findMatchingPlySequence(this.chess.fen(), sample, this.perspective, 3)
 		if (bridged) {
 			const nextChess = new Chess()
 			nextChess.load(bridged.fen)
@@ -1789,6 +1866,7 @@ export class CanvasBoardTracker {
 			this.lastCommittedVisSig = sample.visSig
 			this.lastTimelineSig = tlSig
 			this.lastReconstructSig = ""
+			this.mismatchStreak = 0
 			this.prevSample = sample
 			const fen = nextChess.fen()
 			const res: CanvasTrackerResult = {
@@ -1804,12 +1882,12 @@ export class CanvasBoardTracker {
 			return res
 		}
 
-		// 3b. Self-heal by rolling back 1..2 recent tracked positions + replaying 1 ply
+		// 3b. Self-heal by rolling back 1..4 recent tracked positions + replaying 1..2 plies
 		if (this.fenHistory.length > 1) {
-			const maxBack = Math.min(2, this.fenHistory.length - 1)
+			const maxBack = Math.min(4, this.fenHistory.length - 1)
 			for (let back = 1; back <= maxBack; back++) {
 				const prevFen = this.fenHistory[this.fenHistory.length - 1 - back]
-				const healed = this.findMatchingPlySequence(prevFen, sample, this.perspective, 1)
+				const healed = this.findMatchingPlySequence(prevFen, sample, this.perspective, 2)
 				if (healed) {
 					const nextChess = new Chess()
 					nextChess.load(healed.fen)
@@ -1820,6 +1898,7 @@ export class CanvasBoardTracker {
 					this.lastCommittedVisSig = sample.visSig
 					this.lastTimelineSig = tlSig
 					this.lastReconstructSig = ""
+					this.mismatchStreak = 0
 					this.prevSample = sample
 					const fen = nextChess.fen()
 					const res: CanvasTrackerResult = {
@@ -1842,6 +1921,15 @@ export class CanvasBoardTracker {
 			return { ...this.lastResult, normRect: sample.normRect }
 		}
 
+		// Mid-game guard: never overwrite an actively tracked game with noisy 1-frame pixel guessing unless
+		// 3+ updates consistently disagree (e.g. user started a new mid-game position or jumped lines).
+		if (this.lastCommittedVisSig !== "" && this.moveCount > 0) {
+			this.mismatchStreak++
+			if (this.mismatchStreak < 3 && this.lastResult) {
+				return { ...this.lastResult, normRect: sample.normRect }
+			}
+		}
+
 		// 4. Reconstruct full board position directly from <canvas> piece templates & silhouettes!
 		const reconstructed = this.reconstructBoardFromPixels(getFullSample(), this.perspective, timelineHint?.turn ?? null)
 		if (reconstructed) {
@@ -1855,6 +1943,7 @@ export class CanvasBoardTracker {
 			this.lastCommittedVisSig = sample.visSig
 			this.lastTimelineSig = tlSig
 			this.lastReconstructSig = sample.visSig
+			this.mismatchStreak = 0
 			this.prevSample = sample
 			const fen = reconstructed.fen()
 			const res: CanvasTrackerResult = {

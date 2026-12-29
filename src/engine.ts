@@ -1,6 +1,6 @@
 import { Chess } from "chess.js"
 import { clearArrows, isArrowsAttached, loadArrows } from "./arrows.js"
-import { getActiveBoardElement, getBoardKey, getChess, getPieceMapSnapshot, isBoardDragging, isChessPointActive, markChessPointDirty } from "./content.js"
+import { getActiveBoardElement, getBoardKey, getChess, getPieceMapSnapshot, hasActivePremove, isBoardDragging, isChessPointActive, markChessPointDirty } from "./content.js"
 import { cloudEval } from "./lichess.js"
 import type { Config } from "./types.js"
 import { colorLog } from "./util.js"
@@ -261,7 +261,7 @@ const attachWorkerHandlers = (w: Worker) => {
 			info.lines[ml - 1].moves = mvs
 		}
 
-		if (maxDepth !== null && maxDepth > 0 && depth >= maxDepth) {
+		if (maxDepth !== null && maxDepth > 0 && depth > maxDepth) {
 			w.postMessage("stop")
 			scheduleEmit(true)
 			return
@@ -410,7 +410,7 @@ const ensureWatchers = (callback: () => unknown) => {
 		}
 		const now = Date.now()
 		const cpActive = isChessPointActive()
-		if (!cpActive || now - lastColorSyncMs >= 1200) {
+		if (now - lastColorSyncMs >= 1200) {
 			lastColorSyncMs = now
 			colorSyncHandler?.()
 		}
@@ -420,7 +420,7 @@ const ensureWatchers = (callback: () => unknown) => {
 				let nextChess = getChess()
 				if (!cpActive) {
 					const nextMap = getPieceMapSnapshot()
-					if (prevPlacementMap && Object.keys(nextMap).length > 0) {
+					if (prevPlacementMap && Object.keys(nextMap).length > 0 && !hasActivePremove()) {
 						const deltaTurn = inferTurnByPieceDelta(prevPlacementMap, nextMap)
 						if (deltaTurn && nextChess.turn() !== deltaTurn) {
 							const parts = nextChess.fen().split(" ")
@@ -501,11 +501,18 @@ const ensureWatchers = (callback: () => unknown) => {
 			let relevant = false
 			for (const m of mutations) {
 				const t = m.target
-				if (t instanceof Element && (t.closest("#cc-parent") || t.tagName === "svg" || t.tagName === "line" || t.tagName === "rect")) {
-					continue
+				const el = t instanceof Element ? t : t.parentElement
+				if (el) {
+					if (el.closest("#cc-parent") || el.tagName === "svg" || el.tagName === "line" || el.tagName === "rect") {
+						continue
+					}
+					// Ignore ticking clocks, timers, eval bars, and chat mutations so they never thrash 45ms board rescans
+					if (el.closest("[class*='clock' i], [class*='timer' i], [class*='countdown' i], [class*='eval' i], [class*='chat' i], .rclock, .tclock, .time-white, .time-black")) {
+						continue
+					}
 				}
-				// On ChessPoint, ignore pure style/class clock/animation ticks so caches stay hot on mobile CPUs.
-				if (cpActive && m.type === "attributes") {
+				// Ignore pure style/class hover noise on ChessPoint, while reacting immediately to Flutter aria-label/aria-current move updates
+				if (cpActive && m.type === "attributes" && m.attributeName !== "aria-label" && m.attributeName !== "aria-current") {
 					continue
 				}
 				relevant = true
@@ -516,13 +523,13 @@ const ensureWatchers = (callback: () => unknown) => {
 				triggerFastCheck()
 			}
 		})
-		// Observe DOM children, text updates (Move Timeline pills), class, style, and data-piece.
+		// Observe DOM children, text updates (Move Timeline pills), class, style, data-piece, and Flutter aria-label/aria-current.
 		moveObserver.observe(document.body, {
 			childList: true,
 			subtree: true,
 			characterData: true,
 			attributes: true,
-			attributeFilter: ["class", "style", "data-piece"],
+			attributeFilter: ["class", "style", "data-piece", "aria-label", "aria-current"],
 		})
 	}
 }
@@ -566,10 +573,13 @@ export const startEval = async (chess: Chess, callback: () => unknown, forceRest
 	}
 
 	const fen = chess.fen()
+	const fenParts = fen.split(" ")
+	const hasLegalEp = fenParts[3] && fenParts[3] !== "-" && chess.moves({ verbose: true }).some((m) => m.flags.includes("e"))
+	const coreStateFen = `${fenParts[0]} ${fenParts[1]} ${fenParts[2] || "-"} ${hasLegalEp ? fenParts[3] : "-"}`
 	const myTurn = getSelectedTurn()
 	const turnMode = getTurnMode()
 	const isOppTurn = chess.turn() !== myTurn
-	const stateKey = `${fen}|${myTurn}|${turnMode}`
+	const stateKey = `${coreStateFen}|${myTurn}|${turnMode}`
 	if (!forceRestart && wasActive && stateKey === lastAnalyzedState && (info.waitingForOpponent || info.depth > 0 || activeSearchId !== 0 || pendingSearch !== null)) {
 		info.game = chess
 		info.isOpponentTurn = isOppTurn

@@ -492,7 +492,7 @@ class OverlayService : Service() {
 							chessState.isMoveConsistentWithScreen(bestUci, evalTurnColor, occ, isWhite, ignoreMask)
 						if (!cleanMatch || !evalConsistent) {
 							// Erase stale impossible arrows immediately (e.g. e1->g1 after king already left e1).
-							if (!evalConsistent && mismatch > 0) {
+							if (!evalConsistent) {
 								clearActiveEval()
 							}
 							consecutiveMismatchFrames++

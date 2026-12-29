@@ -251,7 +251,7 @@ class StockfishEngine(
 
 					emitUpdate(false);
 
-					if (currentMaxDepth > 0 && maxSeenDepth >= currentMaxDepth) {
+					if (currentMaxDepth > 0 && maxSeenDepth > currentMaxDepth) {
 						try { worker.postMessage("stop"); } catch (e) {}
 					}
 				};

@@ -535,6 +535,11 @@ export class ChessPointReader {
 		this.lastSemanticsPokeMs = now
 		for (const ph of placeholders) {
 			try {
+				ph.focus?.()
+				if (typeof PointerEvent !== "undefined") {
+					ph.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, composed: true }))
+					ph.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, composed: true }))
+				}
 				ph.click()
 				ph.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true }))
 			} catch {
@@ -545,8 +550,11 @@ export class ChessPointReader {
 
 	public markDirty() {
 		this.dirty = true
-		if (!this.cachedTimelineEl || !this.cachedTimelineEl.isConnected) {
+		if (!this.cachedTimelineEl || !this.cachedTimelineEl.isConnected || this.moves.length === 0) {
 			this.lastDiscoveryMs = 0
+		}
+		if (this.lastPersp === null) {
+			this.lastPerspCheckMs = 0
 		}
 	}
 
@@ -569,7 +577,8 @@ export class ChessPointReader {
 
 	public getCachedPerspective(scopeRoot?: Document | ShadowRoot | null, boardEl?: HTMLElement | null): "White" | "Black" | null {
 		const now = Date.now()
-		if (this.lastPerspBoard === (boardEl ?? null) && now - this.lastPerspCheckMs < 900) {
+		const ttl = this.lastPersp !== null ? 900 : 300
+		if (this.lastPerspBoard === (boardEl ?? null) && now - this.lastPerspCheckMs < ttl) {
 			return this.lastPersp
 		}
 		this.lastPerspCheckMs = now
@@ -794,8 +803,8 @@ export class ChessPointReader {
 			return { ...this.lastResult, perspective: perspective ?? this.lastResult.perspective }
 		}
 
-		// Case A: Full history from Move 1 — mathematically exact!
-		if (pairs[0].num === 1) {
+		// Case A: Full history starting from White's Move 1 — mathematically exact!
+		if (pairs[0].num === 1 && !pairs[0].startsBlack) {
 			const chess = new Chess()
 			const moves: string[] = []
 			const cps: Checkpoint[] = []
@@ -946,18 +955,26 @@ export class ChessPointReader {
 			}
 			if (quick !== this.lastQuickText) {
 				this.lastQuickText = quick
+				const hadMoves = this.moves.length > 0
 				const txt = collectSpacedMoveText(this.cachedTimelineEl, false)
 				let pairs = extractSequentialPairs(txt)
 				if (pairs.length === 0) pairs = extractTableMovePairs(this.cachedTimelineEl)
 				const unnumbered = pairs.length === 0 ? extractUnnumberedSanRun(txt) : []
+				if (pairs.length === 0 && unnumbered.length === 0 && hadMoves) {
+					this.moves = []
+					this.checkpoints = []
+					this.lastRawTextSig = ""
+					this.lastDiscoveryMs = 0
+				}
 				const built = this.buildFromPairs(pairs, unnumbered, this.cachedGameUi, perspective)
 				this.dirty = false
-				if (built && this.moves.length > 0) return built
+				if (built && (this.moves.length > 0 || hadMoves || built.source === "cp_start")) return built
 			}
 		}
 
-		// Throttle full-page discovery cleanly (faster retry when no timeline found yet)
-		const discoveryThrottleMs = this.cachedTimelineEl && this.cachedTimelineEl.isConnected ? 2000 : 400
+		// Throttle full-page discovery cleanly (faster retry at Move 0 or when no timeline found yet)
+		const discoveryThrottleMs =
+			this.cachedTimelineEl && this.cachedTimelineEl.isConnected && this.moves.length > 0 ? 2000 : 250
 		if (!forceRescan && now - this.lastDiscoveryMs < discoveryThrottleMs) {
 			return this.lastResult
 				? { ...this.lastResult, perspective: perspective ?? this.lastResult.perspective, source: "cp_timeline_cached" }

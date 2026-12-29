@@ -141,13 +141,15 @@ export const resetArrowsState = () => {
 }
 
 const needsExternalRectSync = (el: HTMLElement | null): boolean =>
-	!!el && (el.tagName === "CANVAS" || el.tagName.toUpperCase() === "SVG")
+	!!el &&
+	(el.tagName === "CANVAS" ||
+		el.tagName.toUpperCase() === "SVG" ||
+		(!!el.shadowRoot && !el.querySelector(".piece, square")))
 
 const syncCanvasOverlayRect = (force = false) => {
 	if (!arrows || !attachedTargetBoard || !attachedTargetBoard.isConnected) return
 	const isCanvas = attachedTargetBoard.tagName === "CANVAS"
-	const isSvg = attachedTargetBoard.tagName.toUpperCase() === "SVG"
-	if (!isCanvas && !isSvg) return
+	if (!needsExternalRectSync(attachedTargetBoard)) return
 	const parent = arrows.parentElement
 	if (!parent) return
 	const now = Date.now()
