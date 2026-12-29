@@ -2,6 +2,7 @@ package com.chesscompanion.mobile
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -49,8 +50,47 @@ class MainActivity : AppCompatActivity() {
 			requestScreenCapture()
 		}
 
+	private var rememberSummaryView: TextView? = null
+
+	private val createBackupLauncher =
+		registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+			if (uri == null) return@registerForActivityResult
+			try {
+				val json = RememberMeStore.exportBackupJson(this)
+				contentResolver.openOutputStream(uri)?.use { out ->
+					out.write(json.toByteArray(Charsets.UTF_8))
+				}
+				updateRememberSummary()
+				Toast.makeText(this, "Session & logins backup saved!", Toast.LENGTH_LONG).show()
+			} catch (_: Exception) {
+				Toast.makeText(this, "Could not write backup file.", Toast.LENGTH_SHORT).show()
+			}
+		}
+
+	private val restoreBackupLauncher =
+		registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+			if (uri == null) return@registerForActivityResult
+			try {
+				val raw = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+				val summary = RememberMeStore.importBackupJson(this, raw)
+				updateRememberSummary()
+				if (summary == null) {
+					Toast.makeText(this, "Invalid ChessCompanion backup file.", Toast.LENGTH_SHORT).show()
+				} else {
+					Toast.makeText(
+						this,
+						"Restored ${summary.credentialCount} logins & ${summary.cookieOriginCount} site sessions!",
+						Toast.LENGTH_LONG,
+					).show()
+				}
+			} catch (_: Exception) {
+				Toast.makeText(this, "Could not read backup file.", Toast.LENGTH_SHORT).show()
+			}
+		}
+
 	override fun onCreate(savedInstanceState: Bundle?) {
 		super.onCreate(savedInstanceState)
+		RememberMeStore.hydrateIfRestored(this)
 
 		val scroll = ScrollView(this).apply {
 			setBackgroundColor(Color.rgb(17, 19, 21))
@@ -110,6 +150,8 @@ class MainActivity : AppCompatActivity() {
 
 		container.addView(customLinkCard())
 
+		container.addView(rememberMeCard())
+
 		container.addView(
 			modeCard(
 				heading = "5. System Screen Overlay (Any Native Chess App)",
@@ -142,6 +184,189 @@ class MainActivity : AppCompatActivity() {
 
 		scroll.addView(container)
 		setContentView(scroll)
+		updateRememberSummary()
+	}
+
+	override fun onResume() {
+		super.onResume()
+		updateRememberSummary()
+	}
+
+	private fun updateRememberSummary() {
+		rememberSummaryView?.text = RememberMeStore.getSummaryText(this)
+	}
+
+	private fun rememberMeCard(): LinearLayout {
+		val summaryTv = TextView(this).apply {
+			text = RememberMeStore.getSummaryText(this@MainActivity)
+			textSize = 12.5f
+			setTextColor(Color.rgb(52, 211, 153))
+			setPadding(0, 0, 0, dp(8f))
+		}
+		rememberSummaryView = summaryTv
+
+		val btnRow = LinearLayout(this).apply {
+			orientation = LinearLayout.HORIZONTAL
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.MATCH_PARENT,
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+			).apply {
+				bottomMargin = dp(8f)
+			}
+			addView(
+				Button(context).apply {
+					text = "Save Backup"
+					isAllCaps = false
+					textSize = 13f
+					setTextColor(Color.rgb(11, 13, 16))
+					setBackgroundColor(Color.rgb(16, 185, 129))
+					setOnClickListener {
+						createBackupLauncher.launch("chesscompanion-remember-me.ccbackup")
+					}
+				},
+				LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+					rightMargin = dp(6f)
+				},
+			)
+			addView(
+				Button(context).apply {
+					text = "Restore Backup"
+					isAllCaps = false
+					textSize = 13f
+					setTextColor(Color.WHITE)
+					setBackgroundColor(Color.rgb(46, 51, 58))
+					setOnClickListener {
+						restoreBackupLauncher.launch(arrayOf("*/*"))
+					}
+				},
+				LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+			)
+		}
+
+		val manageBtn = Button(this).apply {
+			text = "Saved Logins & Auto-Fill"
+			isAllCaps = false
+			textSize = 13f
+			setTextColor(Color.rgb(209, 213, 219))
+			setBackgroundColor(Color.rgb(34, 38, 44))
+			setOnClickListener { showSavedLoginsDialog() }
+		}
+
+		return LinearLayout(this).apply {
+			orientation = LinearLayout.VERTICAL
+			background = GradientDrawable().apply {
+				cornerRadius = dp(10f).toFloat()
+				setColor(Color.rgb(26, 29, 33))
+			}
+			setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
+			layoutParams = LinearLayout.LayoutParams(
+				LinearLayout.LayoutParams.MATCH_PARENT,
+				LinearLayout.LayoutParams.WRAP_CONTENT,
+			).apply {
+				bottomMargin = dp(12f)
+			}
+			addView(
+				TextView(context).apply {
+					text = "Remember Me & Session Backup"
+					textSize = 16f
+					setTextColor(Color.WHITE)
+				},
+			)
+			addView(
+				TextView(context).apply {
+					text = "Saves site logins, cookies & tokens for Android Auto Backup and 1-tap restore. Tip: updating the APK without uninstalling keeps you signed in automatically; if you uninstall first, tap Save Backup before & Restore Backup after."
+					textSize = 12.5f
+					setTextColor(Color.rgb(156, 163, 175))
+					setPadding(0, dp(5f), 0, dp(8f))
+				},
+			)
+			addView(summaryTv)
+			addView(btnRow)
+			addView(manageBtn)
+		}
+	}
+
+	private fun showSavedLoginsDialog() {
+		val creds = RememberMeStore.listCredentials(this)
+		val lines = if (creds.isEmpty()) {
+			arrayOf("No saved logins yet. Log in inside ChessCompanion or tap Add Login below.")
+		} else {
+			creds.map { "${it.host} — ${it.username}" }.toTypedArray()
+		}
+		AlertDialog.Builder(this)
+			.setTitle("Remembered Site Logins")
+			.setItems(lines) { _, which ->
+				if (creds.isEmpty()) return@setItems
+				val item = creds[which]
+				AlertDialog.Builder(this)
+					.setTitle(item.host)
+					.setMessage("Saved account: ${item.username}")
+					.setPositiveButton("Edit") { _, _ ->
+						showAddEditLoginDialog(item.host, item.username, item.password)
+					}
+					.setNegativeButton("Delete") { _, _ ->
+						RememberMeStore.deleteCredential(this, item.host)
+						updateRememberSummary()
+						Toast.makeText(this, "Removed login for ${item.host}.", Toast.LENGTH_SHORT).show()
+					}
+					.setNeutralButton("Cancel", null)
+					.show()
+			}
+			.setPositiveButton("Add Login") { _, _ ->
+				showAddEditLoginDialog("chess.com", "", "")
+			}
+			.setNegativeButton("Close", null)
+			.setNeutralButton("Clear All") { _, _ ->
+				RememberMeStore.clearAll(this)
+				updateRememberSummary()
+				Toast.makeText(this, "Cleared remembered data.", Toast.LENGTH_SHORT).show()
+			}
+			.show()
+	}
+
+	private fun showAddEditLoginDialog(defaultHost: String, defaultUser: String, defaultPass: String) {
+		val pad = dp(16f)
+		val layout = LinearLayout(this).apply {
+			orientation = LinearLayout.VERTICAL
+			setPadding(pad, dp(8f), pad, 0)
+		}
+		val hostInput = EditText(this).apply {
+			hint = "Site (e.g. chess.com, lichess.org, chesspoint.org)"
+			isSingleLine = true
+			setText(defaultHost)
+		}
+		val userInput = EditText(this).apply {
+			hint = "Username or Email"
+			isSingleLine = true
+			setText(defaultUser)
+		}
+		val passInput = EditText(this).apply {
+			hint = "Password"
+			isSingleLine = true
+			inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+			setText(defaultPass)
+		}
+		layout.addView(hostInput)
+		layout.addView(userInput)
+		layout.addView(passInput)
+
+		AlertDialog.Builder(this)
+			.setTitle("Save Site Login")
+			.setView(layout)
+			.setPositiveButton("Save") { _, _ ->
+				val h = RememberMeStore.normalizeHostKey(hostInput.text?.toString())
+				val u = userInput.text?.toString()?.trim().orEmpty()
+				val p = passInput.text?.toString().orEmpty()
+				if (h.isEmpty() || u.isEmpty() || p.isEmpty()) {
+					Toast.makeText(this, "Enter site, username/email, and password.", Toast.LENGTH_SHORT).show()
+				} else {
+					RememberMeStore.saveCredential(this, h, u, p)
+					updateRememberSummary()
+					Toast.makeText(this, "Saved login for $h!", Toast.LENGTH_SHORT).show()
+				}
+			}
+			.setNegativeButton("Cancel", null)
+			.show()
 	}
 
 	private fun customLinkCard(): LinearLayout {

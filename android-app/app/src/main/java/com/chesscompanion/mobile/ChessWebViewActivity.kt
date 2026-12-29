@@ -20,6 +20,7 @@ import android.os.Message
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -98,6 +99,8 @@ class ChessWebViewActivity : AppCompatActivity() {
 	private var desktopMode: Boolean = false
 	private var colorBtn: TextView? = null
 	private var hideNamesBtn: TextView? = null
+	private var fillLoginBtn: TextView? = null
+	private var lastPromptedLoginKey: String = ""
 	private var nativeEngine: StockfishEngine? = null
 	@Volatile private var nativeSearchId: Int = 0
 	private var popupDialog: AlertDialog? = null
@@ -154,6 +157,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 	@SuppressLint("SetJavaScriptEnabled")
 	override fun onCreate(savedInstanceState: Bundle?) {
 		super.onCreate(savedInstanceState)
+		RememberMeStore.hydrateIfRestored(this)
 
 		extensionBundleJs = readAsset("content.bundle.min.js") ?: ""
 		localManifestJson = readAsset("manifest.json") ?: localManifestJson
@@ -240,6 +244,9 @@ class ChessWebViewActivity : AppCompatActivity() {
 			settings.setSupportMultipleWindows(true)
 			defaultUserAgent = sanitizeUa(settings.userAgentString)
 			settings.userAgentString = defaultUserAgent
+			if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+				importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+			}
 			CookieManager.getInstance().setAcceptCookie(true)
 			CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 			addJavascriptInterface(NativeBridge(), "ChessCompanionNative")
@@ -267,6 +274,9 @@ class ChessWebViewActivity : AppCompatActivity() {
 						settings.userAgentString = defaultUserAgent
 						isFocusable = true
 						isFocusableInTouchMode = true
+						if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+							importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+						}
 						CookieManager.getInstance().setAcceptCookie(true)
 						CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 						layoutParams = FrameLayout.LayoutParams(
@@ -276,6 +286,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 						webChromeClient = object : WebChromeClient() {
 							override fun onCloseWindow(window: WebView?) {
 								CookieManager.getInstance().flush()
+								RememberMeStore.snapshotCookiesFromWebView(this@ChessWebViewActivity, window?.url)
 								popupDialog?.dismiss()
 								popupDialog = null
 								popupWebView?.destroy()
@@ -291,6 +302,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 							override fun onPageFinished(v: WebView?, url: String?) {
 								super.onPageFinished(v, url)
 								CookieManager.getInstance().flush()
+								RememberMeStore.snapshotCookiesFromWebView(this@ChessWebViewActivity, url)
 							}
 						}
 					}
@@ -299,12 +311,15 @@ class ChessWebViewActivity : AppCompatActivity() {
 						.setView(child)
 						.setNegativeButton("Close") { d, _ ->
 							d.dismiss()
+							CookieManager.getInstance().flush()
+							RememberMeStore.snapshotCookiesFromWebView(this@ChessWebViewActivity, popupWebView?.url)
 							popupWebView?.destroy()
 							popupWebView = null
 							popupDialog = null
 						}
 						.setOnDismissListener {
 							CookieManager.getInstance().flush()
+							RememberMeStore.snapshotCookiesFromWebView(this@ChessWebViewActivity, popupWebView?.url)
 							popupWebView?.destroy()
 							popupWebView = null
 							popupDialog = null
@@ -394,9 +409,38 @@ class ChessWebViewActivity : AppCompatActivity() {
 					})();
 				""".trimIndent()
 
+				private fun buildStorageRestoreScript(pendingStorageJson: String): String {
+					return """
+						(function() {
+							try {
+								if (!window.location || !window.location.hostname) return "NO_ORIGIN";
+								var data = $pendingStorageJson;
+								var added = 0;
+								for (var k in data) {
+									if (Object.prototype.hasOwnProperty.call(data, k) && !window.localStorage.getItem(k)) {
+										window.localStorage.setItem(k, String(data[k]));
+										added++;
+									}
+								}
+								return added > 0 ? "APPLIED_NEW" : "APPLIED";
+							} catch (e) {
+								return "ERR";
+							}
+						})();
+					""".trimIndent()
+				}
+
 				override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
 					super.onPageStarted(view, url, favicon)
 					val lower = url?.lowercase().orEmpty()
+					val pendingStorageJson = RememberMeStore.getPendingLocalStorageJson(this@ChessWebViewActivity, url)
+					if (!pendingStorageJson.isNullOrEmpty()) {
+						view?.evaluateJavascript(buildStorageRestoreScript(pendingStorageJson)) { res ->
+							if (res?.contains("APPLIED") == true) {
+								RememberMeStore.markPendingLocalStorageConsumed(this@ChessWebViewActivity, url)
+							}
+						}
+					}
 					if ((lower.startsWith("http://") || lower.startsWith("https://")) && !isAuthOrCaptchaHost(url)) {
 						val resolvedMode = if (siteMode == "chesspoint" || lower.contains("chesspoint")) "chesspoint" else siteMode
 						val quotedMode = JSONObject.quote(resolvedMode)
@@ -423,13 +467,28 @@ class ChessWebViewActivity : AppCompatActivity() {
 							}
 						}
 					}
+					updateFillButtonVisibility(url)
 				}
 
 				override fun onPageFinished(view: WebView?, url: String?) {
 					super.onPageFinished(view, url)
 					CookieManager.getInstance().flush()
+					RememberMeStore.snapshotCookiesFromWebView(this@ChessWebViewActivity, url)
+					updateFillButtonVisibility(url)
+					val pendingStorageJson = RememberMeStore.getPendingLocalStorageJson(this@ChessWebViewActivity, url)
+					if (!pendingStorageJson.isNullOrEmpty()) {
+						view?.evaluateJavascript(buildStorageRestoreScript(pendingStorageJson)) { res ->
+							if (res?.contains("APPLIED") == true) {
+								RememberMeStore.markPendingLocalStorageConsumed(this@ChessWebViewActivity, url)
+								if (res.contains("APPLIED_NEW")) {
+									view.reload()
+								}
+							}
+						}
+					}
 					if ((url?.startsWith("http://") == true || url?.startsWith("https://") == true) && !isAuthOrCaptchaHost(url)) {
 						injectExtension()
+						injectRememberMeHelper()
 					}
 				}
 			}
@@ -540,6 +599,41 @@ class ChessWebViewActivity : AppCompatActivity() {
 		}
 		hideNamesBtn = blurBtn
 
+		val keyFillBtn = TextView(this).apply {
+			text = "Fill"
+			textSize = 11f
+			gravity = Gravity.CENTER
+			setTextColor(Color.rgb(11, 13, 16))
+			background = GradientDrawable().apply {
+				shape = GradientDrawable.OVAL
+				setColor(Color.rgb(250, 204, 21))
+				setStroke(dp(1.2f), Color.argb(140, 0, 0, 0))
+			}
+			elevation = dp(4f).toFloat()
+			visibility = View.GONE
+			setOnClickListener {
+				val cred = RememberMeStore.getCredential(this@ChessWebViewActivity, webView.url)
+				if (cred != null) {
+					val uJson = JSONObject.quote(cred.username)
+					val pJson = JSONObject.quote(cred.password)
+					webView.evaluateJavascript(
+						"if (window.__ccAutoFillLogin) { window.__ccAutoFillLogin($uJson, $pJson); }",
+					) { res ->
+						if (res?.contains("FILLED") == true) {
+							Toast.makeText(this@ChessWebViewActivity, "Filled saved login for ${cred.host}.", Toast.LENGTH_SHORT).show()
+						} else {
+							Toast.makeText(this@ChessWebViewActivity, "Open the site's Sign In form first, then tap Fill.", Toast.LENGTH_SHORT).show()
+						}
+					}
+				}
+			}
+		}
+		fillLoginBtn = keyFillBtn
+
+		controls.addView(
+			keyFillBtn,
+			LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { rightMargin = dp(8f) },
+		)
 		controls.addView(
 			quickColorBtn,
 			LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { rightMargin = dp(8f) },
@@ -675,6 +769,132 @@ class ChessWebViewActivity : AppCompatActivity() {
 		}
 	}
 
+	private fun updateFillButtonVisibility(url: String?) {
+		val cred = RememberMeStore.getCredential(this, url)
+		runOnUiThread {
+			fillLoginBtn?.visibility = if (cred != null) View.VISIBLE else View.GONE
+		}
+	}
+
+	private fun injectRememberMeHelper() {
+		val helperJs = """
+			(function() {
+				try {
+					if (window.ChessCompanionNative && window.ChessCompanionNative.captureSiteStorage) {
+						var snap = {};
+						for (var i = 0; i < window.localStorage.length; i++) {
+							var k = window.localStorage.key(i);
+							if (k) snap[k] = window.localStorage.getItem(k) || "";
+						}
+						window.ChessCompanionNative.captureSiteStorage(window.location.hostname || "", JSON.stringify(snap));
+					}
+				} catch (e) {}
+
+				if (window.__ccRememberHooked) return;
+				window.__ccRememberHooked = true;
+
+				function collectVisibleInputs(root) {
+					var out = [];
+					if (!root) return out;
+					var list = root.querySelectorAll("input");
+					for (var i = 0; i < list.length; i++) out.push(list[i]);
+					var all = root.querySelectorAll("*");
+					for (var j = 0; j < all.length; j++) {
+						if (all[j].shadowRoot) {
+							var sub = collectVisibleInputs(all[j].shadowRoot);
+							for (var s = 0; s < sub.length; s++) out.push(sub[s]);
+						}
+					}
+					return out;
+				}
+
+				function findCredPair() {
+					var inputs = collectVisibleInputs(document);
+					var passEl = null;
+					var passIdx = -1;
+					for (var i = 0; i < inputs.length; i++) {
+						var inp = inputs[i];
+						if (inp.type === "password" && !inp.disabled) {
+							passEl = inp;
+							passIdx = i;
+							break;
+						}
+					}
+					if (!passEl) return null;
+					var userEl = null;
+					for (var j = passIdx - 1; j >= 0; j--) {
+						var c = inputs[j];
+						if (c.disabled || c.type === "hidden" || c.type === "checkbox" || c.type === "radio" || c.type === "submit" || c.type === "button") continue;
+						if (c.type === "email" || c.type === "text" || c.type === "tel" || !c.type) {
+							userEl = c;
+							break;
+						}
+					}
+					if (!userEl) {
+						for (var k = 0; k < inputs.length; k++) {
+							var u = inputs[k];
+							if (u !== passEl && !u.disabled && (u.type === "email" || u.type === "text")) {
+								userEl = u;
+								break;
+							}
+						}
+					}
+					return { userEl: userEl, passEl: passEl };
+				}
+
+				function setNativeValue(el, val) {
+					if (!el) return;
+					var proto = Object.getPrototypeOf(el);
+					var desc = Object.getOwnPropertyDescriptor(proto, "value") || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+					if (desc && desc.set) desc.set.call(el, val);
+					else el.value = val;
+					el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+					el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+				}
+
+				window.__ccAutoFillLogin = function(user, pass) {
+					var pair = findCredPair();
+					if (!pair || !pair.passEl) return "NO_FORM";
+					if (pair.userEl && user) {
+						pair.userEl.focus();
+						setNativeValue(pair.userEl, user);
+					}
+					pair.passEl.focus();
+					setNativeValue(pair.passEl, pass || "");
+					return "FILLED";
+				};
+
+				var lastSubmittedSig = "";
+				function tryCaptureSubmission() {
+					var pair = findCredPair();
+					if (!pair || !pair.passEl) return;
+					var u = pair.userEl ? String(pair.userEl.value || "").trim() : "";
+					var p = String(pair.passEl.value || "");
+					if (!u || !p) return;
+					var sig = u + "\n" + p;
+					if (sig === lastSubmittedSig) return;
+					lastSubmittedSig = sig;
+					if (window.ChessCompanionNative && window.ChessCompanionNative.onLoginSubmitted) {
+						window.ChessCompanionNative.onLoginSubmitted(window.location.hostname || "", u, p);
+					}
+				}
+
+				document.addEventListener("submit", tryCaptureSubmission, true);
+				document.addEventListener("click", function(ev) {
+					var t = ev.target;
+					if (!t || !t.closest) return;
+					if (t.closest("button, [type='submit'], [role='button']")) {
+						tryCaptureSubmission();
+					}
+				}, true);
+				document.addEventListener("keydown", function(ev) {
+					if (ev.key === "Enter") tryCaptureSubmission();
+				}, true);
+			})();
+		""".trimIndent()
+		webView.evaluateJavascript(helperJs, null)
+	}
+
 	private inner class NativeBridge {
 		@JavascriptInterface
 		fun fetchData(url: String, callbackId: String) {
@@ -789,6 +1009,38 @@ class ChessWebViewActivity : AppCompatActivity() {
 				startScreenOverlayInPlace(color)
 			}
 		}
+
+		@JavascriptInterface
+		fun captureSiteStorage(host: String, jsonEntries: String) {
+			RememberMeStore.saveLocalStorageSnapshot(this@ChessWebViewActivity, host, jsonEntries)
+		}
+
+		@JavascriptInterface
+		fun onLoginSubmitted(host: String, username: String, password: String) {
+			val normHost = RememberMeStore.normalizeHostKey(host)
+			val cleanUser = username.trim()
+			if (normHost.isEmpty() || cleanUser.isEmpty() || password.isEmpty()) return
+			val existing = RememberMeStore.getCredential(this@ChessWebViewActivity, normHost)
+			if (existing != null && existing.username == cleanUser && existing.password == password) {
+				return
+			}
+			val promptKey = "$normHost|$cleanUser|$password"
+			if (promptKey == lastPromptedLoginKey) return
+			lastPromptedLoginKey = promptKey
+			runOnUiThread {
+				if (isFinishing || isDestroyed) return@runOnUiThread
+				AlertDialog.Builder(this@ChessWebViewActivity)
+					.setTitle("Remember Login?")
+					.setMessage("Save login for $normHost ($cleanUser) so ChessCompanion remembers you across restarts & backups?")
+					.setPositiveButton("Remember") { _, _ ->
+						RememberMeStore.saveCredential(this@ChessWebViewActivity, normHost, cleanUser, password)
+						updateFillButtonVisibility(webView.url)
+						Toast.makeText(this@ChessWebViewActivity, "Saved login for $normHost!", Toast.LENGTH_SHORT).show()
+					}
+					.setNegativeButton("Not now", null)
+					.show()
+			}
+		}
 	}
 
 	private fun readAsset(name: String): String? {
@@ -809,6 +1061,26 @@ class ChessWebViewActivity : AppCompatActivity() {
 	override fun onPause() {
 		super.onPause()
 		CookieManager.getInstance().flush()
+		RememberMeStore.snapshotCookiesFromWebView(this, webView.url)
+		try {
+			webView.evaluateJavascript(
+				"""
+				(function() {
+					try {
+						if (window.ChessCompanionNative && window.ChessCompanionNative.captureSiteStorage) {
+							var snap = {};
+							for (var i = 0; i < window.localStorage.length; i++) {
+								var k = window.localStorage.key(i);
+								if (k) snap[k] = window.localStorage.getItem(k) || "";
+							}
+							window.ChessCompanionNative.captureSiteStorage(window.location.hostname || "", JSON.stringify(snap));
+						}
+					} catch (e) {}
+				})();
+				""".trimIndent(),
+				null,
+			)
+		} catch (_: Throwable) {}
 		nativeEngine?.stop()
 	}
 
