@@ -25,13 +25,16 @@ class ChessState {
 		reset()
 	}
 
+	@Synchronized
 	fun reset() {
 		history.clear()
 		loadFen(START_FEN)
 	}
 
+	@Synchronized
 	fun getTurnColor(): SideColor = if (turn == 'w') SideColor.WHITE else SideColor.BLACK
 
+	@Synchronized
 	fun loadFen(fen: String): Boolean {
 		val parts = fen.trim().split(Regex("\\s+"))
 		if (parts.isEmpty()) return false
@@ -64,6 +67,7 @@ class ChessState {
 		return true
 	}
 
+	@Synchronized
 	fun toFen(): String {
 		val sb = StringBuilder()
 		for (r in 0..7) {
@@ -91,16 +95,65 @@ class ChessState {
 		return sb.toString()
 	}
 
+	@Synchronized
 	fun toMoveListText(): String =
 		history.mapIndexed { idx, snap ->
 			if (idx % 2 == 0) "${idx / 2 + 1}. ${snap.uci}" else snap.uci
 		}.joinToString(" ")
 
+	@Synchronized
 	fun undo(): Boolean {
 		if (history.isEmpty()) return false
 		val last = history.removeAt(history.lastIndex)
 		loadFen(last.fen)
 		return true
+	}
+
+	data class FrameEvalOutcome(
+		val applied: List<String>,
+		val fen: String,
+		val turnColor: SideColor,
+		val mismatch: Int,
+		val colorMismatch: Int,
+		val evalConsistent: Boolean,
+		val hasHistory: Boolean,
+	)
+
+	@Synchronized
+	fun evaluateOccupancyFrame(
+		occ: BooleanArray,
+		isWhite: BooleanArray,
+		ignoreMask: BooleanArray,
+		bestUci: String?,
+		evalTurnColor: SideColor?,
+	): FrameEvalOutcome {
+		val applied = syncFromOccupancy(occ, isWhite, ignoreMask)
+		val fen = toFen()
+		val turnColor = getTurnColor()
+		val mismatch = if (applied.isEmpty()) countOccMismatch(occ, ignoreMask) else 0
+		val colorMismatch = if (applied.isEmpty()) countColorMismatch(occ, isWhite, ignoreMask) else 0
+		val effectiveEvalTurn = evalTurnColor ?: turnColor
+		val evalConsistent = bestUci == null ||
+			effectiveEvalTurn != turnColor ||
+			isMoveConsistentWithScreen(bestUci, effectiveEvalTurn, occ, isWhite, ignoreMask)
+		return FrameEvalOutcome(
+			applied = applied,
+			fen = fen,
+			turnColor = turnColor,
+			mismatch = mismatch,
+			colorMismatch = colorMismatch,
+			evalConsistent = evalConsistent,
+			hasHistory = history.isNotEmpty(),
+		)
+	}
+
+	@Synchronized
+	fun flipTurnColor(): Pair<String, SideColor>? {
+		val parts = toFen().split(" ").toMutableList()
+		if (parts.size < 2) return null
+		parts[1] = if (parts[1] == "w") "b" else "w"
+		loadFen(parts.joinToString(" "))
+		return toFen() to getTurnColor()
 	}
 
 	/**
@@ -110,6 +163,7 @@ class ChessState {
 	 * Also auto-resets if a fresh starting position appears mid-game (rematch/new game).
 	 * Returns the list of applied UCI moves (empty if already synced or no clean match).
 	 */
+	@Synchronized
 	fun syncFromOccupancy(
 		occ: BooleanArray,
 		isWhite: BooleanArray,
@@ -331,22 +385,25 @@ class ChessState {
 		val mismatched = collectMismatchedSquares(occ, isWhite, ignoreMask)
 		if (mismatched.isEmpty()) return null
 
+		val deadlineNs = System.nanoTime() + 90_000_000L
 		val moves1 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
 		var bestTriple: List<Pair<String, String>>? = null
 		var bestScore = Int.MAX_VALUE
 
-		for (m1 in moves1.take(24)) {
+		for (m1 in moves1.take(20)) {
+			if (System.nanoTime() > deadlineNs) break
 			if (!applyMove(m1.first, m1.second)) continue
 			val fen1 = toFen()
 			val hist1 = history.size
 			val moves2 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
-			for (m2 in moves2.take(24)) {
+			for (m2 in moves2.take(20)) {
+				if (System.nanoTime() > deadlineNs) break
 				if (!applyMove(m2.first, m2.second)) continue
 				val fen2 = toFen()
 				val hist2 = history.size
 				val turn3White = turn == 'w'
 				val moves3 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
-				for (m3 in moves3.take(24)) {
+				for (m3 in moves3.take(20)) {
 					if (!isDestColorValid(m3.second, turn3White, occ, isWhite, ignoreMask)) continue
 					if (!applyMove(m3.first, m3.second)) continue
 					val o = countOccMismatch(occ, ignoreMask)
@@ -366,6 +423,7 @@ class ChessState {
 			}
 			restoreTemp(savedFen, savedHist)
 		}
+		restoreTemp(savedFen, savedHist)
 		return bestTriple
 	}
 
@@ -380,24 +438,28 @@ class ChessState {
 		val mismatched = collectMismatchedSquares(occ, isWhite, ignoreMask)
 		if (mismatched.isEmpty()) return null
 
+		val deadlineNs = System.nanoTime() + 95_000_000L
 		val moves1 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
-		for (m1 in moves1.take(14)) {
+		for (m1 in moves1.take(12)) {
+			if (System.nanoTime() > deadlineNs) break
 			if (!applyMove(m1.first, m1.second)) continue
 			val fen1 = toFen()
 			val hist1 = history.size
 			val moves2 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
-			for (m2 in moves2.take(14)) {
+			for (m2 in moves2.take(12)) {
+				if (System.nanoTime() > deadlineNs) break
 				if (!applyMove(m2.first, m2.second)) continue
 				val fen2 = toFen()
 				val hist2 = history.size
 				val moves3 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
-				for (m3 in moves3.take(14)) {
+				for (m3 in moves3.take(12)) {
+					if (System.nanoTime() > deadlineNs) break
 					if (!applyMove(m3.first, m3.second)) continue
 					val fen3 = toFen()
 					val hist3 = history.size
 					val turn4White = turn == 'w'
 					val moves4 = generateLegalMoves().filter { it.first in mismatched || it.second in mismatched }
-					for (m4 in moves4.take(14)) {
+					for (m4 in moves4.take(12)) {
 						if (!isDestColorValid(m4.second, turn4White, occ, isWhite, ignoreMask)) continue
 						if (!applyMove(m4.first, m4.second)) continue
 						val o = countOccMismatch(occ, ignoreMask)
@@ -415,6 +477,7 @@ class ChessState {
 			}
 			restoreTemp(savedFen, savedHist)
 		}
+		restoreTemp(savedFen, savedHist)
 		return null
 	}
 

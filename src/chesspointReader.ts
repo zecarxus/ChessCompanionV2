@@ -550,11 +550,9 @@ export class ChessPointReader {
 
 	public markDirty() {
 		this.dirty = true
-		if (!this.cachedTimelineEl || !this.cachedTimelineEl.isConnected || this.moves.length === 0) {
+		if (this.cachedTimelineEl && !this.cachedTimelineEl.isConnected) {
+			this.cachedTimelineEl = null
 			this.lastDiscoveryMs = 0
-		}
-		if (this.lastPersp === null) {
-			this.lastPerspCheckMs = 0
 		}
 	}
 

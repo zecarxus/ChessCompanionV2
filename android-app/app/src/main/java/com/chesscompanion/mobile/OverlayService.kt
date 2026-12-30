@@ -38,9 +38,11 @@ import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.Executors
 import kotlin.math.abs
 
 /**
@@ -64,12 +66,16 @@ class OverlayService : Service() {
 		private const val PREFS_NAME = "cc_overlay_prefs"
 	}
 
+	private val syncExecutor = Executors.newSingleThreadExecutor()
+	private val syncDispatcher = syncExecutor.asCoroutineDispatcher()
 	private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 	private lateinit var windowManager: WindowManager
 	private var mediaProjection: MediaProjection? = null
 	private var scanner: ScreenBoardScanner? = null
 	private var stockfish: StockfishEngine? = null
 	private val chessState = ChessState()
+	@Volatile private var occupancySeq: Long = 0L
+	private var lastBoundsSaveMs: Long = 0L
 
 	private var arrowOverlay: ArrowOverlayView? = null
 	private var calibrationView: CalibrationOverlayView? = null
@@ -275,6 +281,7 @@ class OverlayService : Service() {
 		stockfish?.destroy()
 		mediaProjection?.stop()
 		serviceScope.cancel()
+		syncExecutor.shutdownNow()
 		removeSafely(arrowOverlay)
 		removeSafely(calibrationView)
 		removeSafely(bubbleView)
@@ -457,15 +464,25 @@ class OverlayService : Service() {
 			screenHeight = metrics.heightPixels,
 			densityDpi = metrics.densityDpi,
 			onOccupancyFrame = { occ, isWhite, ignoreMask ->
+				val frameId = ++occupancySeq
 				serviceScope.launch {
-					if (!isScanning) return@launch
+					if (!isScanning || frameId != occupancySeq) return@launch
 					lastScreenOcc = occ
 					lastScreenWhite = isWhite
 					lastScreenIgnore = ignoreMask
 
-					val applied = chessState.syncFromOccupancy(occ, isWhite, ignoreMask)
-					val fen = chessState.toFen()
-					val turnColor = chessState.getTurnColor()
+					val bestUci = lastEval?.lines?.firstOrNull()?.moves?.firstOrNull()
+					val evalTurnColor = lastEval?.fen?.split(" ")?.getOrNull(1)?.let {
+						if (it == "b") SideColor.BLACK else SideColor.WHITE
+					}
+					val outcome = withContext(syncDispatcher) {
+						chessState.evaluateOccupancyFrame(occ, isWhite, ignoreMask, bestUci, evalTurnColor)
+					}
+					if (!isScanning || frameId != occupancySeq) return@launch
+
+					val applied = outcome.applied
+					val fen = outcome.fen
+					val turnColor = outcome.turnColor
 					val shouldAnalyze = settings.turnFilter == TurnFilter.BOTH || turnColor == settings.sideColor
 					if (applied.isNotEmpty()) {
 						mainHandler.removeCallbacks(mismatchRecheckRunnable)
@@ -480,18 +497,11 @@ class OverlayService : Service() {
 						}
 						evaluateIfMyTurn(fen)
 					} else {
-						val mismatch = chessState.countOccMismatch(occ, ignoreMask)
-						val colorMismatch = chessState.countColorMismatch(occ, isWhite, ignoreMask)
+						val mismatch = outcome.mismatch
+						val colorMismatch = outcome.colorMismatch
 						val cleanMatch = mismatch == 0 && colorMismatch <= 1
-						val bestUci = lastEval?.lines?.firstOrNull()?.moves?.firstOrNull()
-						val evalTurnColor = lastEval?.fen?.split(" ")?.getOrNull(1)?.let {
-							if (it == "b") SideColor.BLACK else SideColor.WHITE
-						} ?: turnColor
-						val evalConsistent = bestUci == null ||
-							evalTurnColor != turnColor ||
-							chessState.isMoveConsistentWithScreen(bestUci, evalTurnColor, occ, isWhite, ignoreMask)
+						val evalConsistent = outcome.evalConsistent
 						if (!cleanMatch || !evalConsistent) {
-							// Erase stale impossible arrows immediately (e.g. e1->g1 after king already left e1).
 							if (!evalConsistent) {
 								clearActiveEval()
 							}
@@ -502,15 +512,13 @@ class OverlayService : Service() {
 								isOutOfSync = true
 								updateBubbleState(active = true, outOfSync = true)
 								clearActiveEval()
-								statusText?.text = if (chessState.toMoveListText().isBlank()) {
+								statusText?.text = if (!outcome.hasHistory) {
 									"Mid-game board — tap Paste FEN or start new game"
 								} else {
 									"Out of sync (${mismatch}occ/${colorMismatch}col) — tap W↔B, Paste FEN, or Reset"
 								}
-								// Gentle background retry every 700ms so stabilized/reset boards auto-heal without manual Reset.
 								mainHandler.postDelayed(mismatchRecheckRunnable, 700L)
 							} else {
-								// Re-poll static board so consecutiveMismatchFrames never deadlocks at 1.
 								mainHandler.postDelayed(mismatchRecheckRunnable, 180L)
 							}
 						} else {
@@ -550,7 +558,11 @@ class OverlayService : Service() {
 			onBoundsChanged = { bounds ->
 				serviceScope.launch {
 					settings.boardBounds = RectF(bounds)
-					savePrefs()
+					val nowMs = android.os.SystemClock.uptimeMillis()
+					if (nowMs - lastBoundsSaveMs >= 1500L) {
+						lastBoundsSaveMs = nowMs
+						savePrefs()
+					}
 					pushOverlayExclusionRects()
 					redrawArrows()
 				}

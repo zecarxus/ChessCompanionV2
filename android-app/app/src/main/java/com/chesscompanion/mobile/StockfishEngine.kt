@@ -64,9 +64,13 @@ class StockfishEngine(
 			var wasmFailed = false;
 			var stallRetries = 0;
 
+			var searchWatchdog = null;
+			var activeClientTag = 0;
+
 			function clearWatchdogs() {
 				if (readyWatchdog) { clearTimeout(readyWatchdog); readyWatchdog = null; }
 				if (stallWatchdog) { clearTimeout(stallWatchdog); stallWatchdog = null; }
+				if (searchWatchdog) { clearTimeout(searchWatchdog); searchWatchdog = null; }
 				if (emitTimer) { clearTimeout(emitTimer); emitTimer = null; }
 			}
 
@@ -125,17 +129,15 @@ class StockfishEngine(
 
 			function emitUpdate(force) {
 				var now = Date.now();
-				if (!force && lastEmitMs !== 0 && (now - lastEmitMs) < 70) {
+				if (!force && lastEmitMs !== 0 && (now - lastEmitMs) < 95) {
 					if (!emitTimer) {
-						emitTimer = setTimeout(flushEmit, 75);
+						emitTimer = setTimeout(flushEmit, 100);
 					}
 					return;
 				}
 				if (emitTimer) { clearTimeout(emitTimer); emitTimer = null; }
 				flushEmit();
 			}
-
-			var activeClientTag = 0;
 
 			function launchPendingSearch() {
 				if (!worker || !pendingSearch) return;
@@ -162,7 +164,13 @@ class StockfishEngine(
 				if (s.maxDepth > 0) {
 					worker.postMessage("go depth " + s.maxDepth);
 				} else {
-					worker.postMessage("go infinite");
+					// On mobile, cap "infinite" search at depth 18 / 8s so CPU cools down cleanly between moves & matches (prevents thermal ANR).
+					worker.postMessage("go depth 18");
+					searchWatchdog = setTimeout(function() {
+						if (activeSearchId === s.searchId && worker) {
+							try { worker.postMessage("stop"); } catch (e) {}
+						}
+					}, 8000);
 				}
 				stallWatchdog = setTimeout(function() {
 					if (activeSearchId === s.searchId && maxSeenDepth === 0) {
@@ -178,7 +186,7 @@ class StockfishEngine(
 							createWorker(workerSource);
 						}
 					}
-				}, 5000);
+				}, 5500);
 			}
 
 			function createWorker(desiredSource) {
@@ -308,7 +316,7 @@ class StockfishEngine(
 					return;
 				}
 
-				// Reuse existing worker cleanly; auto-restart only if readyok doesn't return within 3000ms.
+				// Reuse existing worker cleanly; auto-restart only if readyok doesn't return within 5500ms.
 				try {
 					activeSearchId = 0;
 					workerReady = false;
@@ -318,7 +326,7 @@ class StockfishEngine(
 						if (currentSearchId === searchId && pendingSearch) {
 							createWorker(desiredSource);
 						}
-					}, 3000);
+					}, 5500);
 				} catch (e) {
 					createWorker(desiredSource);
 				}

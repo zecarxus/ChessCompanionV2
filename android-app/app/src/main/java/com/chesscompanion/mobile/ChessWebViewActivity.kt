@@ -24,6 +24,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -100,13 +101,26 @@ class ChessWebViewActivity : AppCompatActivity() {
 	private var colorBtn: TextView? = null
 	private var hideNamesBtn: TextView? = null
 	private var fillLoginBtn: TextView? = null
+	private var fpsBtn: TextView? = null
+	private var turboFps: Boolean = true
 	private var lastPromptedLoginKey: String = ""
+	private var lastCookieSnapshotMs: Long = 0L
+	private var lastStorageCaptureMs: Long = 0L
+	private var lastKnownUrl: String = DEFAULT_URL
+	private val idbReloadedHosts = HashSet<String>()
 	private var nativeEngine: StockfishEngine? = null
 	@Volatile private var nativeSearchId: Int = 0
 	private var popupDialog: AlertDialog? = null
 	private var popupWebView: WebView? = null
 	private var pendingOverlayColor: String? = null
 	private var siteMode: String = ""
+
+	private fun maybeSnapshotCookiesAsync(url: String?, force: Boolean = false) {
+		val now = System.currentTimeMillis()
+		if (!force && now - lastCookieSnapshotMs < 3_000L) return
+		lastCookieSnapshotMs = now
+		RememberMeStore.snapshotCookiesFromWebViewAsync(this, url, flushCookieManager = force)
+	}
 
 	private val overlayProjectionLauncher =
 		registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -158,6 +172,8 @@ class ChessWebViewActivity : AppCompatActivity() {
 	override fun onCreate(savedInstanceState: Bundle?) {
 		super.onCreate(savedInstanceState)
 		RememberMeStore.hydrateIfRestored(this)
+		turboFps = getSharedPreferences("cc_overlay_prefs", Context.MODE_PRIVATE)
+			.getBoolean("chesspoint_turbo_fps", true)
 
 		extensionBundleJs = readAsset("content.bundle.min.js") ?: ""
 		localManifestJson = readAsset("manifest.json") ?: localManifestJson
@@ -271,7 +287,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 						settings.loadWithOverviewMode = true
 						settings.javaScriptCanOpenWindowsAutomatically = true
 						settings.setSupportMultipleWindows(true)
-						settings.userAgentString = defaultUserAgent
+						settings.userAgentString = this@ChessWebViewActivity.webView.settings.userAgentString
 						isFocusable = true
 						isFocusableInTouchMode = true
 						if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -285,8 +301,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 						)
 						webChromeClient = object : WebChromeClient() {
 							override fun onCloseWindow(window: WebView?) {
-								CookieManager.getInstance().flush()
-								RememberMeStore.snapshotCookiesFromWebView(this@ChessWebViewActivity, window?.url)
+								maybeSnapshotCookiesAsync(window?.url, force = true)
 								popupDialog?.dismiss()
 								popupDialog = null
 								popupWebView?.destroy()
@@ -301,8 +316,15 @@ class ChessWebViewActivity : AppCompatActivity() {
 
 							override fun onPageFinished(v: WebView?, url: String?) {
 								super.onPageFinished(v, url)
-								CookieManager.getInstance().flush()
-								RememberMeStore.snapshotCookiesFromWebView(this@ChessWebViewActivity, url)
+								maybeSnapshotCookiesAsync(url, force = true)
+							}
+
+							override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+								popupDialog?.dismiss()
+								popupDialog = null
+								popupWebView?.destroy()
+								popupWebView = null
+								return true
 							}
 						}
 					}
@@ -311,15 +333,13 @@ class ChessWebViewActivity : AppCompatActivity() {
 						.setView(child)
 						.setNegativeButton("Close") { d, _ ->
 							d.dismiss()
-							CookieManager.getInstance().flush()
-							RememberMeStore.snapshotCookiesFromWebView(this@ChessWebViewActivity, popupWebView?.url)
+							maybeSnapshotCookiesAsync(popupWebView?.url, force = true)
 							popupWebView?.destroy()
 							popupWebView = null
 							popupDialog = null
 						}
 						.setOnDismissListener {
-							CookieManager.getInstance().flush()
-							RememberMeStore.snapshotCookiesFromWebView(this@ChessWebViewActivity, popupWebView?.url)
+							maybeSnapshotCookiesAsync(popupWebView?.url, force = true)
 							popupWebView?.destroy()
 							popupWebView = null
 							popupDialog = null
@@ -342,7 +362,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 				}
 
 				override fun onCloseWindow(window: WebView?) {
-					CookieManager.getInstance().flush()
+					maybeSnapshotCookiesAsync(window?.url, force = true)
 					popupDialog?.dismiss()
 					popupDialog = null
 					popupWebView?.destroy()
@@ -389,11 +409,18 @@ class ChessWebViewActivity : AppCompatActivity() {
 					(function() {
 						if (window.__ccWebglHooked) return;
 						window.__ccWebglHooked = true;
+						function needsCanvasPreserve() {
+							try {
+								return window.localStorage.getItem("cc-chesspoint-mode") === "canvas";
+							} catch (e) {
+								return false;
+							}
+						}
 						function wrapProto(Proto) {
 							if (!Proto || !Proto.prototype || !Proto.prototype.getContext) return;
 							var orig = Proto.prototype.getContext;
 							Proto.prototype.getContext = function(type, attrs) {
-								if (type === "webgl2" || type === "webgl" || type === "experimental-webgl") {
+								if ((type === "webgl2" || type === "webgl" || type === "experimental-webgl") && needsCanvasPreserve()) {
 									var next = {};
 									if (attrs && typeof attrs === "object") {
 										for (var k in attrs) next[k] = attrs[k];
@@ -408,6 +435,28 @@ class ChessWebViewActivity : AppCompatActivity() {
 						if (typeof OffscreenCanvas !== "undefined") wrapProto(OffscreenCanvas);
 					})();
 				""".trimIndent()
+
+				private fun buildDprPerfHookJs(enableTurbo: Boolean): String {
+					val flag = if (enableTurbo) "true" else "false"
+					return """
+						(function() {
+							window.__ccTurboDpr = $flag;
+							if (window.__ccDprHooked) return;
+							window.__ccDprHooked = true;
+							var nativeDpr = Number(window.devicePixelRatio) || 1;
+							window.__ccNativeDpr = nativeDpr;
+							if (nativeDpr > 1.75) {
+								var capped = Math.min(1.6, nativeDpr);
+								try {
+									Object.defineProperty(window, "devicePixelRatio", {
+										configurable: true,
+										get: function() { return window.__ccTurboDpr ? capped : nativeDpr; }
+									});
+								} catch (e) {}
+							}
+						})();
+					""".trimIndent()
+				}
 
 				private fun buildStorageRestoreScript(pendingStorageJson: String): String {
 					return """
@@ -430,8 +479,115 @@ class ChessWebViewActivity : AppCompatActivity() {
 					""".trimIndent()
 				}
 
+				private fun buildIndexedDbRestoreScript(pendingIdbJson: String): String {
+					return """
+						(function() {
+							try {
+								if (!window.indexedDB || !window.location || !window.location.hostname) return;
+								if (window.__ccIdbRestoreRunning) return;
+								window.__ccIdbRestoreRunning = true;
+								var payload = $pendingIdbJson;
+								var dbNames = Object.keys(payload || {});
+								if (!dbNames.length) {
+									window.__ccIdbRestoreRunning = false;
+									return;
+								}
+								var pendingDbs = dbNames.length;
+								var totalAdded = 0;
+								function finishOne() {
+									pendingDbs--;
+									if (pendingDbs <= 0) {
+										window.__ccIdbRestoreRunning = false;
+										if (window.ChessCompanionNative && window.ChessCompanionNative.onIndexedDbRestored) {
+											window.ChessCompanionNative.onIndexedDbRestored(window.location.hostname || "", totalAdded > 0);
+										}
+									}
+								}
+								dbNames.forEach(function(dbName) {
+									var spec = payload[dbName];
+									var stores = (spec && spec.stores) || [];
+									if (!stores.length) { finishOne(); return; }
+									try {
+										var probeReq = window.indexedDB.open(dbName);
+										probeReq.onerror = function() { finishOne(); };
+										probeReq.onsuccess = function() {
+											var db = probeReq.result;
+											var missingStores = stores.filter(function(st) {
+												return !db.objectStoreNames.contains(st.name);
+											});
+											var nextVersion = Math.max(1, (db.version || 0) + 1);
+											db.close();
+											function writeEntries(targetDb) {
+												try {
+													var writeNames = stores.map(function(s) { return s.name; }).filter(function(n) {
+														return targetDb.objectStoreNames.contains(n);
+													});
+													if (!writeNames.length) { targetDb.close(); finishOne(); return; }
+													var tx = targetDb.transaction(writeNames, "readwrite");
+													stores.forEach(function(st) {
+														if (!targetDb.objectStoreNames.contains(st.name)) return;
+														var os = tx.objectStore(st.name);
+														var entries = st.entries || [];
+														entries.forEach(function(item) {
+															try {
+																var existingReq = os.get(item.key);
+																existingReq.onsuccess = function() {
+																	if (existingReq.result === undefined) {
+																		try {
+																			if (st.keyPath !== null && st.keyPath !== undefined) {
+																				os.put(item.val);
+																			} else {
+																				os.put(item.val, item.key);
+																			}
+																			totalAdded++;
+																		} catch (ePut) {}
+																	}
+																};
+															} catch (eGet) {}
+														});
+													});
+													tx.oncomplete = function() { targetDb.close(); finishOne(); };
+													tx.onerror = function() { targetDb.close(); finishOne(); };
+												} catch (eTx) {
+													try { targetDb.close(); } catch (eC) {}
+													finishOne();
+												}
+											}
+											if (missingStores.length > 0) {
+												var upgReq = window.indexedDB.open(dbName, nextVersion);
+												upgReq.onupgradeneeded = function(ev) {
+													var udb = ev.target.result;
+													missingStores.forEach(function(st) {
+														try {
+															var opts = {};
+															if (st.keyPath !== null && st.keyPath !== undefined) opts.keyPath = st.keyPath;
+															if (st.autoIncrement) opts.autoIncrement = true;
+															udb.createObjectStore(st.name, opts);
+														} catch (eCs) {}
+													});
+												};
+												upgReq.onsuccess = function() { writeEntries(upgReq.result); };
+												upgReq.onerror = function() { finishOne(); };
+											} else {
+												var openReq = window.indexedDB.open(dbName);
+												openReq.onsuccess = function() { writeEntries(openReq.result); };
+												openReq.onerror = function() { finishOne(); };
+											}
+										};
+									} catch (eDb) {
+										finishOne();
+									}
+								});
+							} catch (e) {
+								window.__ccIdbRestoreRunning = false;
+							}
+						})();
+					""".trimIndent()
+				}
+
 				override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
 					super.onPageStarted(view, url, favicon)
+					if (!url.isNullOrBlank()) lastKnownUrl = url
 					val lower = url?.lowercase().orEmpty()
 					val pendingStorageJson = RememberMeStore.getPendingLocalStorageJson(this@ChessWebViewActivity, url)
 					if (!pendingStorageJson.isNullOrEmpty()) {
@@ -441,10 +597,15 @@ class ChessWebViewActivity : AppCompatActivity() {
 							}
 						}
 					}
+					val pendingIdbJson = RememberMeStore.getPendingIndexedDbJson(this@ChessWebViewActivity, url)
+					if (!pendingIdbJson.isNullOrEmpty()) {
+						view?.evaluateJavascript(buildIndexedDbRestoreScript(pendingIdbJson), null)
+					}
 					if ((lower.startsWith("http://") || lower.startsWith("https://")) && !isAuthOrCaptchaHost(url)) {
 						val resolvedMode = if (siteMode == "chesspoint" || lower.contains("chesspoint")) "chesspoint" else siteMode
 						val quotedMode = JSONObject.quote(resolvedMode)
-						view?.evaluateJavascript("window.__ccSiteMode = $quotedMode;\n$webglPreserveHookJs", null)
+						val dprHook = if (resolvedMode == "chesspoint") buildDprPerfHookJs(turboFps) else ""
+						view?.evaluateJavascript("window.__ccSiteMode = $quotedMode;\n$dprHook\n$webglPreserveHookJs", null)
 					}
 				}
 
@@ -455,6 +616,7 @@ class ChessWebViewActivity : AppCompatActivity() {
 
 				override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
 					super.doUpdateVisitedHistory(view, url, isReload)
+					if (!url.isNullOrBlank()) lastKnownUrl = url
 					if ((url?.startsWith("http://") == true || url?.startsWith("https://") == true) && !isAuthOrCaptchaHost(url)) {
 						val lower = url.lowercase()
 						val resolvedMode = if (siteMode == "chesspoint" || lower.contains("chesspoint")) "chesspoint" else siteMode
@@ -468,13 +630,15 @@ class ChessWebViewActivity : AppCompatActivity() {
 						}
 					}
 					updateFillButtonVisibility(url)
+					updateFpsButtonVisibility(url)
 				}
 
 				override fun onPageFinished(view: WebView?, url: String?) {
 					super.onPageFinished(view, url)
-					CookieManager.getInstance().flush()
-					RememberMeStore.snapshotCookiesFromWebView(this@ChessWebViewActivity, url)
+					if (!url.isNullOrBlank()) lastKnownUrl = url
+					maybeSnapshotCookiesAsync(url, force = false)
 					updateFillButtonVisibility(url)
+					updateFpsButtonVisibility(url)
 					val pendingStorageJson = RememberMeStore.getPendingLocalStorageJson(this@ChessWebViewActivity, url)
 					if (!pendingStorageJson.isNullOrEmpty()) {
 						view?.evaluateJavascript(buildStorageRestoreScript(pendingStorageJson)) { res ->
@@ -486,10 +650,29 @@ class ChessWebViewActivity : AppCompatActivity() {
 							}
 						}
 					}
+					val pendingIdbJson = RememberMeStore.getPendingIndexedDbJson(this@ChessWebViewActivity, url)
+					if (!pendingIdbJson.isNullOrEmpty()) {
+						view?.evaluateJavascript(buildIndexedDbRestoreScript(pendingIdbJson), null)
+					}
 					if ((url?.startsWith("http://") == true || url?.startsWith("https://") == true) && !isAuthOrCaptchaHost(url)) {
 						injectExtension()
 						injectRememberMeHelper()
 					}
+				}
+
+				override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+					if (view !== this@ChessWebViewActivity.webView) return false
+					runOnUiThread {
+						if (isFinishing || isDestroyed) return@runOnUiThread
+						Toast.makeText(
+							this@ChessWebViewActivity,
+							"Refreshing page after WebView memory reset…",
+							Toast.LENGTH_SHORT,
+						).show()
+						intent.putExtra(EXTRA_START_URL, lastKnownUrl)
+						recreate()
+					}
+					return true
 				}
 			}
 		}
@@ -630,39 +813,74 @@ class ChessWebViewActivity : AppCompatActivity() {
 		}
 		fillLoginBtn = keyFillBtn
 
+		val perfBtn = TextView(this).apply {
+			text = if (turboFps) "60F" else "HD"
+			textSize = 10.5f
+			gravity = Gravity.CENTER
+			setTextColor(if (turboFps) Color.rgb(11, 13, 16) else Color.WHITE)
+			background = GradientDrawable().apply {
+				shape = GradientDrawable.OVAL
+				setColor(if (turboFps) Color.rgb(16, 185, 129) else Color.argb(235, 38, 42, 48))
+				setStroke(dp(1.2f), if (turboFps) Color.argb(140, 0, 0, 0) else Color.argb(120, 255, 255, 255))
+			}
+			elevation = dp(4f).toFloat()
+			visibility = View.GONE
+			setOnClickListener {
+				turboFps = !turboFps
+				getSharedPreferences("cc_overlay_prefs", Context.MODE_PRIVATE)
+					.edit()
+					.putBoolean("chesspoint_turbo_fps", turboFps)
+					.apply()
+				updateFpsButtonVisibility(webView.url)
+				Toast.makeText(
+					this@ChessWebViewActivity,
+					if (turboFps) "60FPS Mobile Boost ON (1.6x DPI)" else "Native HD DPI ON (heavier GPU load)",
+					Toast.LENGTH_SHORT,
+				).show()
+				webView.reload()
+			}
+		}
+		fpsBtn = perfBtn
+
 		controls.addView(
 			keyFillBtn,
-			LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { rightMargin = dp(8f) },
+			LinearLayout.LayoutParams(dp(38f), dp(38f)).apply { rightMargin = dp(5f) },
+		)
+		controls.addView(
+			perfBtn,
+			LinearLayout.LayoutParams(dp(38f), dp(38f)).apply { rightMargin = dp(5f) },
 		)
 		controls.addView(
 			quickColorBtn,
-			LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { rightMargin = dp(8f) },
+			LinearLayout.LayoutParams(dp(38f), dp(38f)).apply { rightMargin = dp(5f) },
 		)
 		controls.addView(
 			blurBtn,
-			LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { rightMargin = dp(8f) },
+			LinearLayout.LayoutParams(dp(38f), dp(38f)).apply { rightMargin = dp(5f) },
 		)
 		controls.addView(
 			urlBtn,
-			LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { rightMargin = dp(8f) },
+			LinearLayout.LayoutParams(dp(38f), dp(38f)).apply { rightMargin = dp(5f) },
 		)
 		controls.addView(
 			pcBtn,
-			LinearLayout.LayoutParams(dp(42f), dp(42f)).apply { rightMargin = dp(8f) },
+			LinearLayout.LayoutParams(dp(38f), dp(38f)).apply { rightMargin = dp(5f) },
 		)
-		controls.addView(toggleBtn, LinearLayout.LayoutParams(dp(46f), dp(46f)))
+		controls.addView(toggleBtn, LinearLayout.LayoutParams(dp(42f), dp(42f)))
 
 		val btnParams = FrameLayout.LayoutParams(
 			FrameLayout.LayoutParams.WRAP_CONTENT,
 			FrameLayout.LayoutParams.WRAP_CONTENT,
 		).apply {
 			gravity = Gravity.BOTTOM or Gravity.END
-			setMargins(0, 0, dp(12f), dp(18f))
+			setMargins(0, 0, dp(10f), dp(18f))
 		}
 		root.addView(controls, btnParams)
 
 		setContentView(root)
 		val startUrl = normalizeUrl(intent?.getStringExtra(EXTRA_START_URL)) ?: DEFAULT_URL
+		lastKnownUrl = startUrl
+		updateFpsButtonVisibility(startUrl)
 		webView.loadUrl(startUrl)
 	}
 
@@ -736,60 +954,169 @@ class ChessWebViewActivity : AppCompatActivity() {
 		val shim = """
 			(function() {
 				window.__ccSiteMode = $quotedMode;
-				if (window.__ccShimReady) return;
-				window.__ccShimReady = true;
-				window.__ccLocalEngineReady = true;
-				window.__ccCallbacks = {};
-				window.__ccCbSeq = 0;
-				window.__ccResolveCb = function(id, payload) {
-					var cb = window.__ccCallbacks[id];
-					if (cb) {
-						delete window.__ccCallbacks[id];
-						cb(payload);
-					}
-				};
-				window.chrome = window.chrome || {};
-				window.chrome.runtime = {
-					getURL: function(path) { return "https://local.chesscompanion/" + path; },
-					sendMessage: function(msg, callback) {
-						var id = "cb_" + (++window.__ccCbSeq);
-						window.__ccCallbacks[id] = callback || function() {};
-						if (msg && msg.id === "fetchData" && typeof msg.url === "string") {
-							window.ChessCompanionNative.fetchData(msg.url, id);
-						} else {
-							window.__ccResolveCb(id, { error: "Unsupported message", response: null });
+				if (window.__ccInitialized) return "ALREADY";
+				if (!window.__ccShimReady) {
+					window.__ccShimReady = true;
+					window.__ccLocalEngineReady = true;
+					window.__ccCallbacks = {};
+					window.__ccCbSeq = 0;
+					window.__ccResolveCb = function(id, payload) {
+						var cb = window.__ccCallbacks[id];
+						if (cb) {
+							delete window.__ccCallbacks[id];
+							cb(payload);
 						}
-					}
-				};
+					};
+					window.chrome = window.chrome || {};
+					window.chrome.runtime = {
+						getURL: function(path) { return "https://local.chesscompanion/" + path; },
+						sendMessage: function(msg, callback) {
+							var id = "cb_" + (++window.__ccCbSeq);
+							window.__ccCallbacks[id] = callback || function() {};
+							if (msg && msg.id === "fetchData" && typeof msg.url === "string") {
+								window.ChessCompanionNative.fetchData(msg.url, id);
+							} else {
+								window.__ccResolveCb(id, { error: "Unsupported message", response: null });
+							}
+						}
+					};
+				}
+				return "READY";
 			})();
 		""".trimIndent()
 
-		webView.evaluateJavascript(shim) {
-			webView.evaluateJavascript(extensionBundleJs, null)
+		webView.evaluateJavascript(shim) { res ->
+			if (res?.contains("ALREADY") != true) {
+				webView.evaluateJavascript(extensionBundleJs, null)
+			}
 		}
 	}
 
 	private fun updateFillButtonVisibility(url: String?) {
-		val cred = RememberMeStore.getCredential(this, url)
+		val hasCred = RememberMeStore.hasCredentialFast(this, url)
 		runOnUiThread {
-			fillLoginBtn?.visibility = if (cred != null) View.VISIBLE else View.GONE
+			fillLoginBtn?.visibility = if (hasCred) View.VISIBLE else View.GONE
 		}
 	}
 
+	private fun updateFpsButtonVisibility(url: String?) {
+		val lower = url?.lowercase().orEmpty()
+		val show = siteMode == "chesspoint" || lower.contains("chesspoint")
+		val density = resources.displayMetrics.density
+		val strokeW = (1.2f * density).toInt()
+		runOnUiThread {
+			fpsBtn?.visibility = if (show) View.VISIBLE else View.GONE
+			if (show) {
+				fpsBtn?.text = if (turboFps) "60F" else "HD"
+				fpsBtn?.setTextColor(if (turboFps) Color.rgb(11, 13, 16) else Color.WHITE)
+				fpsBtn?.background = GradientDrawable().apply {
+					shape = GradientDrawable.OVAL
+					setColor(if (turboFps) Color.rgb(16, 185, 129) else Color.argb(235, 38, 42, 48))
+					setStroke(strokeW, if (turboFps) Color.argb(140, 0, 0, 0) else Color.argb(120, 255, 255, 255))
+				}
+			}
+		}
+	}
+
+	private val captureStorageAndIdbJs = """
+		(function() {
+			try {
+				var host = window.location.hostname || "";
+				if (!host) return;
+				if (window.ChessCompanionNative && window.ChessCompanionNative.captureSiteStorage) {
+					var snap = {};
+					for (var i = 0; i < window.localStorage.length; i++) {
+						var k = window.localStorage.key(i);
+						if (k) snap[k] = window.localStorage.getItem(k) || "";
+					}
+					window.ChessCompanionNative.captureSiteStorage(host, JSON.stringify(snap));
+				}
+				if (window.indexedDB && typeof window.indexedDB.databases === "function" &&
+					window.ChessCompanionNative && window.ChessCompanionNative.captureSiteIndexedDb &&
+					!window.__ccIdbCapturing) {
+					window.__ccIdbCapturing = true;
+					window.indexedDB.databases().then(function(dbs) {
+						var out = {};
+						var list = (dbs || []).filter(function(d) {
+							var n = String(d && d.name || "");
+							var nl = n.toLowerCase();
+							return n && nl.indexOf("workbox") === -1 && nl.indexOf("canvaskit") === -1 && nl.indexOf("flutter-asset") === -1;
+						}).slice(0, 6);
+						if (!list.length) { window.__ccIdbCapturing = false; return; }
+						var left = list.length;
+						function doneOne() {
+							left--;
+							if (left <= 0) {
+								window.__ccIdbCapturing = false;
+								try {
+									if (Object.keys(out).length > 0) {
+										window.ChessCompanionNative.captureSiteIndexedDb(host, JSON.stringify(out));
+									}
+								} catch (eSend) {}
+							}
+						}
+						list.forEach(function(info) {
+							try {
+								var req = window.indexedDB.open(info.name);
+								req.onerror = function() { doneOne(); };
+								req.onsuccess = function() {
+									var db = req.result;
+									try {
+										var storeNames = Array.prototype.slice.call(db.objectStoreNames || []);
+										if (!storeNames.length) { db.close(); doneOne(); return; }
+										var tx = db.transaction(storeNames, "readonly");
+										var dbEntry = { version: db.version || 1, stores: [] };
+										storeNames.forEach(function(sn) {
+											try {
+												var st = tx.objectStore(sn);
+												var stSpec = { name: sn, keyPath: st.keyPath, autoIncrement: !!st.autoIncrement, entries: [] };
+												dbEntry.stores.push(stSpec);
+												var curReq = st.openCursor();
+												var count = 0;
+												curReq.onsuccess = function(ev) {
+													var cursor = ev.target.result;
+													if (!cursor || count >= 120) return;
+													count++;
+													try {
+														var sVal = JSON.stringify(cursor.value);
+														if (sVal && sVal.length <= 24000) {
+															stSpec.entries.push({ key: cursor.key, val: JSON.parse(sVal) });
+														}
+													} catch (eSer) {}
+													cursor.continue();
+												};
+											} catch (eSt) {}
+										});
+										tx.oncomplete = function() {
+											var hasData = dbEntry.stores.some(function(s) { return s.entries.length > 0; });
+											if (hasData) out[info.name] = dbEntry;
+											db.close();
+											doneOne();
+										};
+										tx.onerror = function() { db.close(); doneOne(); };
+									} catch (eInner) {
+										try { db.close(); } catch (eC) {}
+										doneOne();
+									}
+								};
+							} catch (eOpen) { doneOne(); }
+						});
+					}).catch(function() { window.__ccIdbCapturing = false; });
+				}
+			} catch (e) {
+				window.__ccIdbCapturing = false;
+			}
+		})();
+	""".trimIndent()
+
 	private fun injectRememberMeHelper() {
+		val now = System.currentTimeMillis()
+		if (now - lastStorageCaptureMs >= 3_500L) {
+			lastStorageCaptureMs = now
+			webView.evaluateJavascript(captureStorageAndIdbJs, null)
+		}
 		val helperJs = """
 			(function() {
-				try {
-					if (window.ChessCompanionNative && window.ChessCompanionNative.captureSiteStorage) {
-						var snap = {};
-						for (var i = 0; i < window.localStorage.length; i++) {
-							var k = window.localStorage.key(i);
-							if (k) snap[k] = window.localStorage.getItem(k) || "";
-						}
-						window.ChessCompanionNative.captureSiteStorage(window.location.hostname || "", JSON.stringify(snap));
-					}
-				} catch (e) {}
-
 				if (window.__ccRememberHooked) return;
 				window.__ccRememberHooked = true;
 
@@ -1016,6 +1343,24 @@ class ChessWebViewActivity : AppCompatActivity() {
 		}
 
 		@JavascriptInterface
+		fun captureSiteIndexedDb(host: String, jsonPayload: String) {
+			RememberMeStore.saveIndexedDbSnapshot(this@ChessWebViewActivity, host, jsonPayload)
+		}
+
+		@JavascriptInterface
+		fun onIndexedDbRestored(host: String, didWriteNew: Boolean) {
+			val norm = RememberMeStore.normalizeHostKey(host)
+			RememberMeStore.markPendingIndexedDbConsumed(this@ChessWebViewActivity, norm)
+			if (didWriteNew && norm.isNotEmpty() && idbReloadedHosts.add(norm)) {
+				runOnUiThread {
+					if (!isFinishing && !isDestroyed) {
+						webView.reload()
+					}
+				}
+			}
+		}
+
+		@JavascriptInterface
 		fun onLoginSubmitted(host: String, username: String, password: String) {
 			val normHost = RememberMeStore.normalizeHostKey(host)
 			val cleanUser = username.trim()
@@ -1060,26 +1405,9 @@ class ChessWebViewActivity : AppCompatActivity() {
 
 	override fun onPause() {
 		super.onPause()
-		CookieManager.getInstance().flush()
-		RememberMeStore.snapshotCookiesFromWebView(this, webView.url)
+		maybeSnapshotCookiesAsync(webView.url, force = true)
 		try {
-			webView.evaluateJavascript(
-				"""
-				(function() {
-					try {
-						if (window.ChessCompanionNative && window.ChessCompanionNative.captureSiteStorage) {
-							var snap = {};
-							for (var i = 0; i < window.localStorage.length; i++) {
-								var k = window.localStorage.key(i);
-								if (k) snap[k] = window.localStorage.getItem(k) || "";
-							}
-							window.ChessCompanionNative.captureSiteStorage(window.location.hostname || "", JSON.stringify(snap));
-						}
-					} catch (e) {}
-				})();
-				""".trimIndent(),
-				null,
-			)
+			webView.evaluateJavascript(captureStorageAndIdbJs, null)
 		} catch (_: Throwable) {}
 		nativeEngine?.stop()
 	}
@@ -1092,9 +1420,14 @@ class ChessWebViewActivity : AppCompatActivity() {
 	override fun onDestroy() {
 		super.onDestroy()
 		popupDialog?.dismiss()
-		popupWebView?.destroy()
+		popupWebView?.let { pv ->
+			(pv.parent as? ViewGroup)?.removeView(pv)
+			pv.destroy()
+		}
+		popupWebView = null
 		scope.cancel()
 		nativeEngine?.destroy()
+		(webView.parent as? ViewGroup)?.removeView(webView)
 		webView.destroy()
 	}
 }

@@ -499,10 +499,12 @@ const getCpReader = (): ChessPointReader => {
 }
 
 export const markChessPointDirty = () => {
-	cachedBoardInfoMs = 0
-	cachedRootsMs = 0
 	lastCanvasSyncMs = 0
 	cpReader?.markDirty()
+	if (cachedBoardInfo && !cachedBoardInfo.board.isConnected) {
+		cachedBoardInfoMs = 0
+		cachedRootsMs = 0
+	}
 }
 
 export const getChessPointReadMode = (): ChessPointReadMode => getChessPointMode()
@@ -855,14 +857,11 @@ const syncCanvasState = (
 	const hint = tl ? { fen: tl.fen, moveCount: tl.moveCount, turn: tl.turn } : null
 
 	// Fast path in AUTO mode: when a verified Move Timeline is active, emit at 0ms when tl.sig changes
-	// and throttle expensive GPU getImageData() verification to once every 900ms (~90%+ less mobile jank!).
+	// and NEVER stall mobile WebGL GPUs with periodic 900ms getImageData() polling once viewport crop is locked!
 	if (mode === "auto" && tl) {
 		const tlChanged = tl.sig !== lastCanvasSyncTlSig
 		const canvasChanged = lastCanvasSyncCanvas !== canvas
-		const needGpuVerify =
-			canvasChanged ||
-			(needsCropLock && now - lastCanvasGpuMs >= 350) ||
-			(!tlChanged && now - lastCanvasGpuMs >= 900)
+		const needGpuVerify = canvasChanged || (needsCropLock && now - lastCanvasGpuMs >= 650)
 
 		if (!needGpuVerify) {
 			if (tlChanged || !lastCanvasSyncResult) {
@@ -886,7 +885,7 @@ const syncCanvasState = (
 			return lastCanvasSyncResult
 		}
 
-		// Calm background GPU verification (at most ~1.1x/sec while Move Timeline drives moves instantly)
+		// Initial mount / crop-lock check only (runs once per canvas, never repeats mid-game!)
 		lastCanvasGpuMs = now
 		const cvRes = tracker.syncFromCanvas(canvas, hint, activeLayers)
 		if (cvRes && !(cvRes.source === "canvas_reconstruct" && tl.moveCount > 0)) {

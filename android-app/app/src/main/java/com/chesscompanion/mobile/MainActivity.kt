@@ -77,9 +77,10 @@ class MainActivity : AppCompatActivity() {
 				if (summary == null) {
 					Toast.makeText(this, "Invalid ChessCompanion backup file.", Toast.LENGTH_SHORT).show()
 				} else {
+					val tokenCount = summary.storageHostCount + summary.indexedDbHostCount
 					Toast.makeText(
 						this,
-						"Restored ${summary.credentialCount} logins & ${summary.cookieOriginCount} site sessions!",
+						"Restored ${summary.credentialCount} logins, ${summary.cookieOriginCount} cookie origins & $tokenCount token stores!",
 						Toast.LENGTH_LONG,
 					).show()
 				}
@@ -274,7 +275,7 @@ class MainActivity : AppCompatActivity() {
 			)
 			addView(
 				TextView(context).apply {
-					text = "Saves site logins, cookies & tokens for Android Auto Backup and 1-tap restore. Tip: updating the APK without uninstalling keeps you signed in automatically; if you uninstall first, tap Save Backup before & Restore Backup after."
+					text = "Saves Google Sign-In / OAuth cookies, IndexedDB & localStorage auth tokens, and site passwords for Android Auto Backup and 1-tap restore. Updating the APK keeps you signed in; if uninstalling first, tap Save Backup before & Restore Backup after."
 					textSize = 12.5f
 					setTextColor(Color.rgb(156, 163, 175))
 					setPadding(0, dp(5f), 0, dp(8f))

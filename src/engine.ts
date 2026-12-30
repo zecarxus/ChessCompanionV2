@@ -496,23 +496,34 @@ const ensureWatchers = (callback: () => unknown) => {
 
 	if (!moveObserver) {
 		moveObserver = new MutationObserver((mutations) => {
-			if (document.hidden) return
+			if (document.hidden || isBoardDragging()) return
 			const cpActive = isChessPointActive()
+			const activeBoard = getActiveBoardElement()
 			let relevant = false
 			for (const m of mutations) {
 				const t = m.target
 				const el = t instanceof Element ? t : t.parentElement
 				if (el) {
-					if (el.closest("#cc-parent") || el.tagName === "svg" || el.tagName === "line" || el.tagName === "rect") {
+					if (
+						el.closest("#cc-parent") ||
+						el.classList.contains("toastify") ||
+						el.tagName === "svg" ||
+						el.tagName === "line" ||
+						el.tagName === "rect"
+					) {
 						continue
 					}
-					// Ignore ticking clocks, timers, eval bars, and chat mutations so they never thrash 45ms board rescans
+					// Ignore ticking clocks, timers, eval bars, and chat mutations so they never thrash board rescans
 					if (el.closest("[class*='clock' i], [class*='timer' i], [class*='countdown' i], [class*='eval' i], [class*='chat' i], .rclock, .tclock, .time-white, .time-black")) {
 						continue
 					}
 				}
-				// Ignore pure style/class hover noise on ChessPoint, while reacting immediately to Flutter aria-label/aria-current move updates
+				// On ChessPoint, react only to DOM text/semantics moves, never CSS style/class animation updates
 				if (cpActive && m.type === "attributes" && m.attributeName !== "aria-label" && m.attributeName !== "aria-current") {
+					continue
+				}
+				// Ignore pure style animations outside the active chessboard element
+				if (m.type === "attributes" && m.attributeName === "style" && activeBoard && el && !activeBoard.contains(el)) {
 					continue
 				}
 				relevant = true
@@ -652,11 +663,6 @@ export const startEval = async (chess: Chess, callback: () => unknown, forceRest
 	clearWorkerStallTimer()
 	if (preferNativeEngine || !wanted) {
 		runNativeEval(searchId, fen, chess.turn(), targetLines, targetDepth)
-		workerStallTimer = setTimeout(() => {
-			if (info.depth === 0 && analysisActive && searchId === currentSearchId && !info.waitingForOpponent) {
-				runNativeEval(searchId, fen, chess.turn(), targetLines, targetDepth)
-			}
-		}, 5500)
 	} else {
 		pendingSearch = { searchId, fen, turn: chess.turn(), multiPv: targetLines, maxDepth: targetDepth }
 		if (!engine || enginePathLoaded !== wanted) {
